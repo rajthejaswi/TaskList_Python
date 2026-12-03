@@ -1,0 +1,391 @@
+"""Shared widgets: column definitions, nullable editors, the task tree."""
+from __future__ import annotations
+
+from PySide6.QtCore import QDate, QEvent, QObject, QTimer, Qt, Signal
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QCompleter,
+                               QDateEdit, QDoubleSpinBox, QLineEdit,
+                               QStyledItemDelegate, QTreeWidget)
+
+# (key, header, default width)
+COLUMNS = [
+    ("context", "Context", 90),
+    ("priority", "Priority", 62),
+    ("category", "Category", 85),
+    ("task", "Task", 380),
+    ("verb", "Verb", 85),
+    ("followup", "FollowUp", 92),
+    ("complete_by", "CompleteBy", 92),
+    ("assigned_to", "Assigned To", 110),
+    ("info", "Info", 120),
+]
+COL_INDEX = {k: i for i, (k, _, _) in enumerate(COLUMNS)}
+TASK_COL = COL_INDEX["task"]
+INFO_COL = COL_INDEX["info"]
+DATE_KEYS = ("followup", "complete_by")
+LOOKUP_KEYS = ("context", "category", "verb")
+
+ID_ROLE = Qt.ItemDataRole.UserRole
+RAW_ROLE = Qt.ItemDataRole.UserRole + 1
+CHECK_ROLE = Qt.ItemDataRole.UserRole + 2
+
+NULL_DATE = QDate(1900, 1, 1)
+
+ICON_NOTES = "\U0001F4DD"   # memo
+ICON_LINKS = "\U0001F517"   # link
+ICON_ATTACH = "\U0001F4CE"  # paperclip
+
+
+def iso_to_qdate(s: str) -> QDate | None:
+    if not s:
+        return None
+    d = QDate.fromString(s, Qt.DateFormat.ISODate)
+    return d if d.isValid() else None
+
+
+def format_value(key: str, raw, date_fmt: str) -> str:
+    if raw is None or raw == "":
+        return ""
+    if key == "priority":
+        try:
+            return f"{float(raw):.2f}"
+        except (TypeError, ValueError):
+            return ""
+    if key in DATE_KEYS:
+        d = iso_to_qdate(raw)
+        return d.toString(date_fmt) if d else str(raw)
+    return str(raw)
+
+
+# --------------------------------------------------------------- editors
+class NullableDateEdit(QDateEdit):
+    """A QDateEdit that can be empty.
+
+    Empty is shown blank.  When the user starts interacting with an empty field
+    it jumps to today; if they leave without changing anything it stays empty.
+    Delete/Backspace with the whole text selected clears it.
+    """
+
+    def __init__(self, parent=None, date_fmt="yyyy-MM-dd"):
+        super().__init__(parent)
+        self.setCalendarPopup(True)
+        self.setDisplayFormat(date_fmt)
+        self.setMinimumDate(NULL_DATE)
+        self.setSpecialValueText(" ")
+        self._was_null = True
+        self._touched = False
+        self._internal = False
+        self.dateChanged.connect(self._on_changed)
+        self.calendarWidget().clicked.connect(self._mark_touched)
+        self.calendarWidget().activated.connect(self._mark_touched)
+        self.set_iso("")
+
+    def _on_changed(self, _d):
+        if not self._internal:
+            self._touched = True
+
+    def _mark_touched(self, *_):
+        self._touched = True
+
+    def _set_internal(self, d: QDate):
+        self._internal = True
+        self.setDate(d)
+        self._internal = False
+
+    def set_iso(self, s: str):
+        d = iso_to_qdate(s)
+        self._was_null = d is None
+        self._touched = False
+        self._set_internal(d or NULL_DATE)
+
+    def iso(self) -> str:
+        d = self.date()
+        if d == NULL_DATE:
+            return ""
+        if self._was_null and not self._touched:
+            return ""
+        return d.toString("yyyy-MM-dd")
+
+    def clear_date(self):
+        self._touched = True
+        self._internal = True
+        self.setDate(NULL_DATE)
+        self._internal = False
+
+    def _wake(self):
+        if self.date() == NULL_DATE:
+            self._set_internal(QDate.currentDate())
+
+    def mousePressEvent(self, e):
+        self._wake()
+        super().mousePressEvent(e)
+
+    def focusInEvent(self, e):
+        self._wake()
+        super().focusInEvent(e)
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        if not self.iso():
+            self._set_internal(NULL_DATE)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and \
+                e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.clear_date()
+            return
+        if e.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and \
+                self.lineEdit().selectedText() == self.lineEdit().text():
+            self.clear_date()
+            return
+        self._touched = True
+        super().keyPressEvent(e)
+
+
+class PrioritySpin(QDoubleSpinBox):
+    """0.00 – 99.99, blank means 'no priority'."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDecimals(2)
+        self.setRange(-1.0, 99.99)
+        self.setSingleStep(1.0)
+        self.setSpecialValueText(" ")
+        self.setAlignment(Qt.AlignmentFlag.AlignRight)
+
+    def set_priority(self, v):
+        self.setValue(-1.0 if v is None or v == "" else float(v))
+
+    def priority(self):
+        v = self.value()
+        return None if v < 0 else round(v, 2)
+
+
+def make_lookup_combo(parent, items, current=""):
+    cb = QComboBox(parent)
+    cb.setEditable(True)
+    cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    cb.addItem("")
+    cb.addItems(items)
+    if current and current not in items:
+        cb.addItem(current)
+    cb.setCurrentText(current or "")
+    cb.completer().setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+    return cb
+
+
+# --------------------------------------------------------------- delegate
+class TaskDelegate(QStyledItemDelegate):
+    """Inline editors for the task tree cells."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.allow_task_edit = False   # set only while F2 opens an editor on the Task column
+
+    def createEditor(self, parent, option, index):
+        key = COLUMNS[index.column()][0]
+        if key == "info":
+            return None
+        if key == "task" and not self.allow_task_edit:   # double-click on Task opens details instead
+            return None
+        if key in LOOKUP_KEYS:
+            return make_lookup_combo(parent, self.win.db.get_lookup(key))
+        if key == "priority":
+            return PrioritySpin(parent)
+        if key in DATE_KEYS:
+            return NullableDateEdit(parent, self.win.settings["date_format"])
+        ed = QLineEdit(parent)
+        if key == "assigned_to":
+            comp = QCompleter(self.win.db.distinct_values("assigned_to"), ed)
+            comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            ed.setCompleter(comp)
+        return ed
+
+    def setEditorData(self, editor, index):
+        key = COLUMNS[index.column()][0]
+        raw = index.data(RAW_ROLE)
+        if key in LOOKUP_KEYS:
+            editor.setCurrentText(raw or "")
+        elif key == "priority":
+            editor.set_priority(raw)
+        elif key in DATE_KEYS:
+            editor.set_iso(raw or "")
+        else:
+            editor.setText(raw or "")
+
+    def setModelData(self, editor, model, index):
+        key = COLUMNS[index.column()][0]
+        if key in LOOKUP_KEYS:
+            raw = editor.currentText().strip()
+        elif key == "priority":
+            raw = editor.priority()
+        elif key in DATE_KEYS:
+            raw = editor.iso()
+        else:
+            raw = editor.text().strip()
+        if raw == index.data(RAW_ROLE):
+            return
+        model.setData(index, raw, RAW_ROLE)
+        model.setData(index, format_value(key, raw, self.win.settings["date_format"]),
+                      Qt.ItemDataRole.DisplayRole)
+
+
+# --------------------------------------------------------------- tree
+class TaskTree(QTreeWidget):
+    moveRequested = Signal(str)                 # 'up' | 'down' | 'left' | 'right'
+    dropRequested = Signal(list, object, str)   # ids, target id, 'into'|'before'|'after'|'root'
+    deleteRequested = Signal()
+    detailsRequested = Signal()
+    toggleDoneRequested = Signal()
+
+    def __init__(self, done_mode: bool, parent=None):
+        super().__init__(parent)
+        self.done_mode = done_mode
+        self.setColumnCount(len(COLUMNS))
+        self.setHeaderLabels([h for _, h, _ in COLUMNS])
+        self.setTreePosition(TASK_COL)          # indentation & checkbox live in the Task column
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setUniformRowHeights(True)
+        self.setAllColumnsShowFocus(True)
+        self.setRootIsDecorated(True)
+        self.setExpandsOnDoubleClick(False)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
+                             | QAbstractItemView.EditTrigger.EditKeyPressed)
+        hdr = self.header()
+        hdr.setSectionsMovable(False)
+        hdr.setSectionsClickable(True)
+        hdr.setStretchLastSection(True)
+        hdr.setMinimumSectionSize(30)
+        if not done_mode:
+            self.setDragEnabled(True)
+            self.setAcceptDrops(True)
+            self.viewport().setAcceptDrops(True)
+            self.setDropIndicatorShown(True)
+            self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+            self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    # --- helpers
+    def all_items(self):
+        stack = [self.topLevelItem(i) for i in range(self.topLevelItemCount() - 1, -1, -1)]
+        while stack:
+            it = stack.pop()
+            yield it
+            for i in range(it.childCount() - 1, -1, -1):
+                stack.append(it.child(i))
+
+    def selected_top_items(self):
+        """Selected items (visual order) that don't have a selected ancestor."""
+        out = []
+        for it in self.all_items():
+            if not it.isSelected():
+                continue
+            p, covered = it.parent(), False
+            while p is not None:
+                if p.isSelected():
+                    covered = True
+                    break
+                p = p.parent()
+            if not covered:
+                out.append(it)
+        return out
+
+    def selected_ids(self):
+        return [it.data(0, ID_ROLE) for it in self.selected_top_items()]
+
+    # --- keyboard
+    def keyPressEvent(self, e):
+        if self.state() == QAbstractItemView.State.EditingState:
+            return super().keyPressEvent(e)
+        key, mods = e.key(), e.modifiers()
+        ctrl = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
+        arrows = {Qt.Key.Key_Up: "up", Qt.Key.Key_Down: "down",
+                  Qt.Key.Key_Left: "left", Qt.Key.Key_Right: "right"}
+        if ctrl and key in arrows:
+            if not self.done_mode:
+                self.moveRequested.emit(arrows[key])
+            return
+        if key == Qt.Key.Key_Delete:
+            self.deleteRequested.emit()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.detailsRequested.emit()
+            return
+        if key == Qt.Key.Key_F2 and self.currentColumn() == TASK_COL:
+            item = self.currentItem()
+            delegate = self.itemDelegate()
+            if item is not None and isinstance(delegate, TaskDelegate):
+                delegate.allow_task_edit = True
+                try:
+                    self.editItem(item, TASK_COL)    # editor is created synchronously
+                finally:
+                    delegate.allow_task_edit = False
+            return
+        if key == Qt.Key.Key_Space:
+            self.toggleDoneRequested.emit()
+            return
+        super().keyPressEvent(e)
+
+    # --- drag & drop (the database does the move, then the view reloads)
+    def dragMoveEvent(self, e):
+        if self.done_mode or e.source() is not self:
+            e.ignore()
+            return
+        super().dragMoveEvent(e)
+
+    def dropEvent(self, e):
+        if self.done_mode or e.source() is not self:
+            e.ignore()
+            return
+        target = self.itemAt(e.position().toPoint())
+        ind = self.dropIndicatorPosition()
+        P = QAbstractItemView.DropIndicatorPosition
+        if target is None or ind == P.OnViewport:
+            mode, tid = "root", None
+        elif ind == P.OnItem:
+            mode, tid = "into", target.data(0, ID_ROLE)
+        elif ind == P.AboveItem:
+            mode, tid = "before", target.data(0, ID_ROLE)
+        else:
+            mode, tid = "after", target.data(0, ID_ROLE)
+        ids = self.selected_ids()
+        # Tell Qt nothing was moved so it does not touch the items itself.
+        e.setDropAction(Qt.DropAction.IgnoreAction)
+        e.accept()
+        self.setState(QAbstractItemView.State.NoState)
+        self.viewport().update()
+        QTimer.singleShot(0, lambda: self.dropRequested.emit(ids, tid, mode))
+
+
+class FileDropList:
+    """Mixin helper: install on a QListWidget to accept dropped files."""
+
+    @staticmethod
+    def install(widget, callback):
+        widget.setAcceptDrops(True)
+        widget.viewport().setAcceptDrops(True)
+        filt = _FileDropFilter(widget, callback)
+        widget.viewport().installEventFilter(filt)
+        widget._file_drop_filter = filt
+
+
+class _FileDropFilter(QObject):
+    def __init__(self, parent, callback):
+        super().__init__(parent)
+        self.callback = callback
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            if ev.mimeData().hasUrls():
+                ev.acceptProposedAction()
+                return True
+        elif t == QEvent.Type.Drop and ev.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in ev.mimeData().urls() if u.isLocalFile()]
+            ev.acceptProposedAction()
+            if paths:
+                self.callback(paths)
+            return True
+        return False

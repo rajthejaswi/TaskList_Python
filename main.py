@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""Task List – a nested task manager backed by a single SQLite database.
+
+Run:  python main.py [--db path/to/tasks.db]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+from PySide6.QtCore import QByteArray, QDate, QItemSelectionModel, QTimer, Qt
+from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QIcon, QImage, QKeySequence,
+                           QPainter, QPixmap, QShortcut)
+from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLineEdit,
+                               QMainWindow, QMessageBox, QPushButton,
+                               QTabWidget, QToolButton, QTreeWidgetItem,
+                               QVBoxLayout, QWidget)
+
+from db import Database
+from dialogs import DetailDialog, SettingsDialog, merged_settings
+from widgets import (CHECK_ROLE, COL_INDEX, COLUMNS, ICON_ATTACH,
+                     ICON_LINKS, ICON_NOTES, ID_ROLE, INFO_COL, RAW_ROLE,
+                     TASK_COL, TaskDelegate, TaskTree, format_value)
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+ICON_DIR = os.path.join(APP_DIR, "icons")
+
+
+CUSTOM_ICON = os.path.join(ICON_DIR, "custom_icon.png")   # drop your own PNG here to replace the feather
+
+
+def custom_icon_path():
+    return CUSTOM_ICON if os.path.exists(CUSTOM_ICON) else None
+
+
+def _make_custom_ico(png: str):
+    """Create icons/custom_icon.ico from the custom PNG (for Windows desktop shortcuts)."""
+    ico = os.path.join(ICON_DIR, "custom_icon.ico")
+    try:
+        if not os.path.exists(ico) or os.path.getmtime(ico) < os.path.getmtime(png):
+            img = QImage(png)
+            if not img.isNull():
+                img.scaled(256, 256, Qt.AspectRatioMode.KeepAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation).save(ico, "ICO")
+    except Exception:
+        pass
+
+
+def banner_pixmap(size: int, color: str, dpr: float = 1.0) -> QPixmap:
+    """Icon shown next to the app name: your custom PNG, or the feather tinted to the banner text colour."""
+    px = max(8, int(size * dpr))
+    custom = custom_icon_path()
+    if custom:
+        pm = QPixmap(custom)
+        if pm.isNull():
+            return QPixmap()
+        pm = pm.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        pm.setDevicePixelRatio(dpr)
+        return pm
+    glyph = QPixmap(os.path.join(ICON_DIR, "feather_glyph.png"))
+    if glyph.isNull():
+        return QPixmap()
+    glyph = glyph.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    tinted = QPixmap(glyph.size())
+    tinted.fill(Qt.GlobalColor.transparent)
+    p = QPainter(tinted)
+    p.drawPixmap(0, 0, glyph)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    p.fillRect(tinted.rect(), QColor(color))
+    p.end()
+    tinted.setDevicePixelRatio(dpr)
+    return tinted
+
+
+def app_icon() -> QIcon:
+    """App icon in all sizes (title bar, taskbar, Alt-Tab, dock). A custom PNG wins over the feather."""
+    custom = custom_icon_path()
+    if custom:
+        _make_custom_ico(custom)
+        return QIcon(custom)
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256, 512):
+        path = os.path.join(ICON_DIR, f"app_icon_{size}.png")
+        if os.path.exists(path):
+            icon.addFile(path)
+    return icon
+
+
+def set_windows_app_id():
+    """On Windows, make the taskbar show our icon instead of Python's."""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TaskList.Desktop.App")
+        except Exception:
+            pass
+
+
+def notes_count(plain: str) -> int:
+    return sum(1 for line in (plain or "").splitlines() if line.strip())
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, db: Database):
+        super().__init__()
+        self.db = db
+        self.settings = merged_settings(db.get_setting("app_settings"))
+        self._loading = False
+        self._syncing_widths = False
+        self._tasks: dict[int, dict] = {}
+        self._width_timer = QTimer(self, singleShot=True, interval=400)
+        self._width_timer.timeout.connect(self._save_widths)
+
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ------------- banner (icon + application name)
+        self.banner_bar = QWidget(self)
+        self.banner_bar.setObjectName("BannerBar")
+        self.banner_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bh = QHBoxLayout(self.banner_bar)
+        bh.setContentsMargins(12, 6, 12, 6)
+        bh.setSpacing(8)
+        self.banner_icon = QLabel(self.banner_bar)
+        self.banner_icon.setObjectName("BannerIcon")
+        self.banner = QLabel(self.banner_bar)
+        self.banner.setObjectName("Banner")
+        bh.addWidget(self.banner_icon)
+        bh.addWidget(self.banner, 1)
+        root.addWidget(self.banner_bar)
+
+        body = QWidget(self)
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(6, 5, 6, 4)
+        bl.setSpacing(4)
+        root.addWidget(body, 1)
+
+        # ------------- toolbar row
+        bar = QHBoxLayout()
+        bar.setSpacing(4)
+        self.quick = QLineEdit(self)
+        self.quick.setPlaceholderText("Add task…  Enter = peer of highlighted task   "
+                                      "Ctrl+Enter = subtask   (Ctrl+N to jump here)")
+        self.quick.returnPressed.connect(lambda: self.quick_add(False))
+        QShortcut(QKeySequence("Ctrl+Return"), self.quick,
+                  activated=lambda: self.quick_add(True)).setContext(Qt.ShortcutContext.WidgetShortcut)
+        QShortcut(QKeySequence("Ctrl+Enter"), self.quick,
+                  activated=lambda: self.quick_add(True)).setContext(Qt.ShortcutContext.WidgetShortcut)
+        bar.addWidget(self.quick, 3)
+
+        def btn(text, tip, slot):
+            b = QToolButton(self)
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setAutoRaise(False)
+            b.clicked.connect(slot)
+            bar.addWidget(b)
+            return b
+
+        btn("+ Peer", "Add as peer of the highlighted task (Enter)", lambda: self.quick_add(False))
+        btn("+ Sub", "Add as subtask of the highlighted task (Ctrl+Enter)", lambda: self.quick_add(True))
+        btn("New…", "New task with all details (Ctrl+Shift+N)", self.new_with_details)
+        btn("Details", "Open details of the highlighted task (Enter)", self.open_details)
+        btn("Delete", "Delete selected tasks and their subtasks (Del)", self.delete_selected)
+        bar.addSpacing(8)
+        btn("Manual order", "Clear column sorting and show your own order", self.set_manual_order)
+        btn("Expand", "Expand all", lambda: self.expand_all(True))
+        btn("Collapse", "Collapse all", lambda: self.expand_all(False))
+        bar.addSpacing(8)
+        self.filter = QLineEdit(self)
+        self.filter.setPlaceholderText("Filter…")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(lambda _: self._filter_timer.start())
+        self._filter_timer = QTimer(self, singleShot=True, interval=200)
+        self._filter_timer.timeout.connect(self.refresh)
+        bar.addWidget(self.filter, 1)
+        sb = QPushButton("⚙ Settings", self)
+        sb.setAutoDefault(False)
+        sb.clicked.connect(self.open_settings)
+        bar.addWidget(sb)
+        bl.addLayout(bar)
+
+        # ------------- tabs with trees
+        self.tabs = QTabWidget(self)
+        self.tabs.setDocumentMode(True)
+        self.active_tree = TaskTree(False, self)
+        self.done_tree = TaskTree(True, self)
+        self.tabs.addTab(self.active_tree, "Active")
+        self.tabs.addTab(self.done_tree, "Done")
+        bl.addWidget(self.tabs, 1)
+        self.delegate = TaskDelegate(self)
+        for tree in (self.active_tree, self.done_tree):
+            tree.setItemDelegate(self.delegate)
+            tree.itemChanged.connect(self.on_item_changed)
+            tree.itemExpanded.connect(lambda it: self.on_expand(it, True))
+            tree.itemCollapsed.connect(lambda it: self.on_expand(it, False))
+            tree.itemDoubleClicked.connect(self.on_double_click)
+            tree.header().sectionClicked.connect(self.on_header_clicked)
+            tree.header().sectionResized.connect(
+                lambda c, o, n, t=tree: self.on_section_resized(t, c, n))
+            tree.moveRequested.connect(self.move_selected)
+            tree.dropRequested.connect(self.on_drop)
+            tree.deleteRequested.connect(self.delete_selected)
+            tree.detailsRequested.connect(self.open_details)
+            tree.toggleDoneRequested.connect(self.toggle_done_selected)
+
+        self.statusBar().showMessage(
+            "Double-click Task / Enter: details · F2: edit cell (incl. Task name) · Double-click other cells: edit · Space: done/undone · "
+            "Ctrl+→ / Ctrl+←: make subtask / peer · Ctrl+↑/↓: move · Del: delete · "
+            "Drag onto a task to nest", 0)
+
+        QShortcut(QKeySequence("Ctrl+N"), self, activated=self.focus_quick)
+        QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self.new_with_details)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self.filter.setFocus)
+        QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
+        quit_act = QAction("Quit", self, shortcut=QKeySequence(QKeySequence.StandardKey.Quit),
+                           triggered=self.close)
+        self.addAction(quit_act)
+
+        self.apply_settings()
+        geo = self.db.get_setting("window_geometry")
+        if geo:
+            self.restoreGeometry(QByteArray.fromBase64(geo.encode()))
+        else:
+            self.resize(1280, 800)
+
+    # ================================================================ settings
+    def save_settings(self):
+        self.db.set_setting("app_settings", self.settings)
+
+    def apply_settings(self):
+        s, c = self.settings, self.settings["colors"]
+        self.setWindowTitle(s["app_name"])
+        self.banner.setText(s["app_name"])
+        icon_px = int(s["banner_font_size"] * 1.9)
+        self.banner_icon.setPixmap(banner_pixmap(icon_px, c["banner_fg"], self.devicePixelRatioF()))
+        QApplication.setWindowIcon(app_icon())
+        ui_font = QApplication.font()
+        ui_font.setPointSize(s["ui_font_size"])
+        QApplication.setFont(ui_font)
+        list_font = QFont(s["font_family"], s["font_size"])
+        sep = f"border-bottom: 1px solid {c['row_line']};" if s["row_lines"] else ""
+        pad = s["row_padding"]
+        self.setStyleSheet(f"""
+            QMainWindow, QDialog {{ background: {c['window_bg']}; }}
+            QLabel, QCheckBox, QGroupBox {{ color: {c['window_fg']}; }}
+            QWidget#BannerBar {{ background: {c['banner_bg']}; }}
+            QLabel#BannerIcon {{ background: transparent; }}
+            QLabel#Banner {{ background: transparent; color: {c['banner_fg']};
+                font-size: {s['banner_font_size']}pt; font-weight: bold; }}
+            QTreeWidget, QListWidget, QTextEdit {{ background: {c['list_bg']}; color: {c['list_fg']};
+                alternate-background-color: {c['alt_bg']};
+                selection-background-color: {c['sel_bg']}; selection-color: {c['sel_fg']}; }}
+            QTreeWidget::item {{ padding-top: {pad}px; padding-bottom: {pad}px; {sep} }}
+            QTreeWidget::item:selected, QListWidget::item:selected {{
+                background: {c['sel_bg']}; color: {c['sel_fg']}; }}
+            QHeaderView::section {{ background: {c['header_bg']}; color: {c['header_fg']};
+                padding: 2px 4px; border: none; border-right: 1px solid {c['row_line']};
+                border-bottom: 1px solid {c['row_line']}; }}
+        """)
+        for tree in (self.active_tree, self.done_tree):
+            tree.setFont(list_font)
+            tree.header().setFont(list_font)
+            tree.setIndentation(s["indentation"])
+            tree.setAlternatingRowColors(s["alt_rows"])
+        self.restore_column_widths()
+        self.refresh()
+
+    def restore_column_widths(self):
+        widths = self.settings.get("column_widths") or [w for _, _, w in COLUMNS]
+        self._syncing_widths = True
+        for tree in (self.active_tree, self.done_tree):
+            for i, w in enumerate(widths[:len(COLUMNS)]):
+                tree.header().resizeSection(i, int(w))
+        self._syncing_widths = False
+
+    def reset_column_widths(self):
+        self.settings["column_widths"] = None
+        self.save_settings()
+        self.restore_column_widths()
+
+    def on_section_resized(self, tree, col, new):
+        if self._syncing_widths:
+            return
+        other = self.done_tree if tree is self.active_tree else self.active_tree
+        self._syncing_widths = True
+        other.header().resizeSection(col, new)
+        self._syncing_widths = False
+        self._width_timer.start()
+
+    def _save_widths(self):
+        hdr = self.active_tree.header()
+        self.settings["column_widths"] = [hdr.sectionSize(i) for i in range(len(COLUMNS))]
+        self.save_settings()
+
+    def open_settings(self):
+        SettingsDialog(self).exec()
+
+    # ================================================================ loading
+    def current_tree(self) -> TaskTree:
+        return self.done_tree if self.tabs.currentIndex() == 1 else self.active_tree
+
+    def _sort_key_fn(self):
+        col = self.settings.get("sort_col", -1)
+        if col is None or col < 0:
+            return None
+        key = COLUMNS[col][0]
+
+        def keyf(t):
+            if key == "info":
+                v = notes_count(t["notes_plain"]) + t["n_urls"] + t["n_att"]
+                return v if v else None
+            v = t.get(key)
+            if v is None or v == "":
+                return None
+            if key == "priority":
+                return float(v)
+            return str(v).casefold()
+        return keyf
+
+    def _ordered(self, ids, done_roots=False):
+        keyf = self._sort_key_fn()
+        tasks = self._tasks
+        if keyf is None:
+            if done_roots:   # most recently completed first
+                return sorted(ids, key=lambda i: tasks[i]["completed_at"] or "", reverse=True)
+            return ids
+        have = [i for i in ids if keyf(tasks[i]) is not None]
+        empty = [i for i in ids if keyf(tasks[i]) is None]
+        have.sort(key=lambda i: keyf(tasks[i]), reverse=bool(self.settings.get("sort_desc")))
+        return have + empty
+
+    def refresh(self, select_ids=None, tree_for_select=None):
+        rows = self.db.fetch_all()
+        self._tasks = {r["id"]: r for r in rows}
+        children: dict = {}
+        for r in rows:   # rows are already ordered by parent, position
+            children.setdefault(r["parent_id"], []).append(r["id"])
+        self._children = children
+        needle = self.filter.text().strip().casefold()
+        for tree, done in ((self.active_tree, False), (self.done_tree, True)):
+            sel = select_ids if (select_ids is not None and
+                                 (tree_for_select is None or tree_for_select is tree)) else None
+            self._populate(tree, done, needle, sel)
+        n_act, n_done = self.db.counts()
+        self.tabs.setTabText(0, f"Active ({n_act})")
+        self.tabs.setTabText(1, f"Done ({n_done})")
+        hdr_col = self.settings.get("sort_col", -1)
+        for tree in (self.active_tree, self.done_tree):
+            h = tree.header()
+            if hdr_col is not None and hdr_col >= 0:
+                h.setSortIndicatorShown(True)
+                h.setSortIndicator(hdr_col, Qt.SortOrder.DescendingOrder if self.settings.get("sort_desc")
+                                   else Qt.SortOrder.AscendingOrder)
+            else:
+                h.setSortIndicatorShown(False)
+
+    def _populate(self, tree: TaskTree, done: bool, needle: str, select_ids):
+        tasks, children = self._tasks, self._children
+        # save view state
+        if select_ids is None:
+            select_ids = [it.data(0, ID_ROLE) for it in tree.selectedItems()]
+            cur = tree.currentItem()
+            current_id = cur.data(0, ID_ROLE) if cur else None
+        else:
+            current_id = select_ids[0] if select_ids else None
+        scroll = tree.verticalScrollBar().value()
+
+        def kids(tid):
+            return [c for c in children.get(tid, []) if bool(tasks[c]["done"]) == done]
+
+        roots = [t["id"] for t in tasks.values()
+                 if bool(t["done"]) == done and
+                 (t["parent_id"] is None or bool(tasks[t["parent_id"]]["done"]) != done)]
+        if not done:
+            # keep manual order for active roots: order by children[None] sequence
+            order = {tid: i for i, tid in enumerate(children.get(None, []))}
+            roots.sort(key=lambda i: (order.get(i, 10 ** 9), tasks[i]["position"]))
+
+        keep: dict[int, bool] = {}
+        if needle:
+            def matches(t):
+                hay = " ".join(str(t.get(k) or "") for k, _, _ in COLUMNS if k != "info")
+                return needle in (hay + " " + (t["notes_plain"] or "")).casefold()
+
+            def visit(tid):
+                ok = matches(tasks[tid])
+                for c in kids(tid):
+                    ok = visit(c) or ok
+                keep[tid] = ok
+                return ok
+            for r in roots:
+                visit(r)
+
+        self._loading = True
+        tree.setUpdatesEnabled(False)
+        tree.clear()
+        id_to_item = {}
+        expand_list = []
+
+        def build(parent_item, ids, is_root):
+            for tid in self._ordered(ids, done_roots=(done and is_root)):
+                if needle and not keep.get(tid):
+                    continue
+                t = tasks[tid]
+                item = QTreeWidgetItem(parent_item if parent_item is not None else tree)
+                self._fill_item(item, t, done)
+                id_to_item[tid] = item
+                sub = kids(tid)
+                if sub:
+                    expand_list.append((item, bool(t["expanded"]) or bool(needle)))
+                    build(item, sub, False)
+
+        build(None, roots, True)
+        for item, exp in expand_list:
+            item.setExpanded(exp)
+        # restore selection
+        for tid in select_ids or []:
+            it = id_to_item.get(tid)
+            if it:
+                it.setSelected(True)
+        if current_id in id_to_item:
+            tree.setCurrentItem(id_to_item[current_id], TASK_COL,
+                                QItemSelectionModel.SelectionFlag.NoUpdate)
+        tree.setUpdatesEnabled(True)
+        tree.verticalScrollBar().setValue(scroll)
+        if current_id in id_to_item:
+            tree.scrollToItem(id_to_item[current_id])
+        self._loading = False
+
+    def _fill_item(self, item: QTreeWidgetItem, t: dict, done: bool):
+        s, c = self.settings, self.settings["colors"]
+        fmt = s["date_format"]
+        item.setData(0, ID_ROLE, t["id"])
+        for col, (key, _, _) in enumerate(COLUMNS):
+            if key == "info":
+                parts, tips = [], []
+                n_notes, n_urls, n_att = notes_count(t["notes_plain"]), t["n_urls"], t["n_att"]
+                if n_notes:
+                    parts.append(f"{ICON_NOTES}{n_notes}")
+                    tips.append(f"{n_notes} line(s) of notes")
+                if n_urls:
+                    parts.append(f"{ICON_LINKS}{n_urls}")
+                    tips.append(f"{n_urls} link(s)")
+                if n_att:
+                    parts.append(f"{ICON_ATTACH}{n_att}")
+                    tips.append(f"{n_att} attachment(s)")
+                item.setText(col, "  ".join(parts))
+                item.setToolTip(col, "\n".join(tips + ["Double-click to open details"]))
+                continue
+            raw = t.get(key)
+            item.setData(col, RAW_ROLE, raw)
+            item.setText(col, format_value(key, raw, fmt))
+        item.setTextAlignment(COL_INDEX["priority"],
+                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        item.setToolTip(TASK_COL, t["task"])
+        flags = (Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled
+                 | Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsUserCheckable)
+        if not done:
+            flags |= Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsDropEnabled
+        item.setFlags(flags)
+        item.setCheckState(TASK_COL, Qt.CheckState.Checked if done else Qt.CheckState.Unchecked)
+        item.setData(TASK_COL, CHECK_ROLE, bool(done))
+
+        if done:
+            brush = QBrush(QColor(c["done_fg"]))
+            for col in range(len(COLUMNS)):
+                item.setForeground(col, brush)
+            if s["strike_done"]:
+                f = item.font(TASK_COL)
+                f.setStrikeOut(True)
+                item.setFont(TASK_COL, f)
+            if t.get("completed_at"):
+                item.setToolTip(TASK_COL, f"{t['task']}\nCompleted {t['completed_at'].replace('T', ' ')}")
+            if t["parent_id"] is not None and t["parent_id"] in self._tasks and \
+                    not self._tasks[t["parent_id"]]["done"]:
+                item.setToolTip(TASK_COL, item.toolTip(TASK_COL) +
+                                f"\nSubtask of (active): {self._tasks[t['parent_id']]['task']}")
+        else:
+            today = QDate.currentDate().toString("yyyy-MM-dd")
+            if t["complete_by"] and t["complete_by"] < today:
+                item.setForeground(COL_INDEX["complete_by"], QBrush(QColor(c["overdue_fg"])))
+                item.setForeground(TASK_COL, QBrush(QColor(c["overdue_fg"])))
+            if t["followup"] and t["followup"] <= today:
+                item.setForeground(COL_INDEX["followup"], QBrush(QColor(c["followup_fg"])))
+
+    # ================================================================ events
+    def on_item_changed(self, item: QTreeWidgetItem, col: int):
+        if self._loading:
+            return
+        tid = item.data(0, ID_ROLE)
+        if tid is None:
+            return
+        key = COLUMNS[col][0]
+        if col == TASK_COL:
+            checked = item.checkState(TASK_COL) == Qt.CheckState.Checked
+            if checked != bool(item.data(TASK_COL, CHECK_ROLE)):
+                QTimer.singleShot(0, lambda: self.set_done([tid], checked))
+                return
+            text = item.text(TASK_COL).strip()
+            if text and text != self._tasks.get(tid, {}).get("task"):
+                self.db.update_task(tid, task=text)
+                self._tasks[tid]["task"] = text
+                self._schedule_refresh()
+            return
+        if key == "info":
+            return
+        raw = item.data(col, RAW_ROLE)
+        if self._tasks.get(tid, {}).get(key) == raw:
+            return
+        self.db.update_task(tid, **{key: raw})
+        self._tasks[tid][key] = raw
+        self._schedule_refresh()
+
+    def _schedule_refresh(self):
+        if not hasattr(self, "_refresh_timer"):
+            self._refresh_timer = QTimer(self, singleShot=True, interval=0)
+            self._refresh_timer.timeout.connect(self._deferred_refresh)
+        self._refresh_timer.start()
+
+    def _deferred_refresh(self):
+        for tree in (self.active_tree, self.done_tree):
+            if tree.state() == tree.State.EditingState:
+                self._refresh_timer.start(300)
+                return
+        self.refresh()
+
+    def on_expand(self, item, expanded):
+        if self._loading:
+            return
+        tid = item.data(0, ID_ROLE)
+        self.db.set_expanded([tid], expanded)
+        if tid in self._tasks:
+            self._tasks[tid]["expanded"] = int(expanded)
+
+    def on_double_click(self, item, col):
+        if col in (INFO_COL, TASK_COL):
+            self.open_details(item.data(0, ID_ROLE))
+
+    def on_header_clicked(self, col):
+        if self.settings.get("sort_col") == col:
+            self.settings["sort_desc"] = not self.settings.get("sort_desc")
+        else:
+            self.settings["sort_col"] = col
+            self.settings["sort_desc"] = False
+        self.save_settings()
+        self.refresh()
+
+    def set_manual_order(self):
+        self.settings["sort_col"] = -1
+        self.settings["sort_desc"] = False
+        self.save_settings()
+        self.refresh()
+
+    def _is_sorted(self):
+        c = self.settings.get("sort_col", -1)
+        return c is not None and c >= 0
+
+    def expand_all(self, flag):
+        tree = self.current_tree()
+        ids = [it.data(0, ID_ROLE) for it in tree.all_items() if it.childCount()]
+        self.db.set_expanded(ids, flag)
+        self.refresh()
+
+    # ================================================================ actions
+    def focus_quick(self):
+        self.quick.setFocus()
+        self.quick.selectAll()
+
+    def _highlighted(self):
+        """The highlighted task in the Active tab (or None)."""
+        if self.tabs.currentIndex() != 0:
+            return None
+        it = self.active_tree.currentItem()
+        if it is None or not it.isSelected():
+            sel = self.active_tree.selectedItems()
+            it = sel[-1] if sel else None
+        return it.data(0, ID_ROLE) if it else None
+
+    def _placement(self, as_child):
+        cur = self._highlighted()
+        if cur is None:
+            return None, None, {}
+        t = self._tasks.get(cur) or self.db.get_task(cur)
+        inherit = {"context": t.get("context", "")}
+        if as_child:
+            self.db.set_expanded([cur], True)
+            return cur, None, inherit
+        return t["parent_id"], cur, inherit
+
+    def quick_add(self, as_child=False):
+        text = self.quick.text().strip()
+        if not text:
+            self.quick.setFocus()
+            return
+        parent, after, inherit = self._placement(as_child)
+        fields = {"task": text, "category": self.settings["default_category"], **inherit}
+        new_id = self.db.add_task(fields, parent, after)
+        self.quick.clear()
+        if self.tabs.currentIndex() != 0:
+            self.tabs.setCurrentIndex(0)
+        self.refresh(select_ids=[new_id], tree_for_select=self.active_tree)
+        self.quick.setFocus()
+
+    def new_with_details(self):
+        parent, after, inherit = self._placement(False)
+        dlg = DetailDialog(self, None, parent, after,
+                           defaults={"category": self.settings["default_category"], **inherit})
+        if dlg.exec():
+            self.tabs.setCurrentIndex(0)
+            self.refresh(select_ids=[dlg.task_id], tree_for_select=self.active_tree)
+
+    def open_details(self, tid=None):
+        if not isinstance(tid, int):
+            it = self.current_tree().currentItem()
+            if not it:
+                return
+            tid = it.data(0, ID_ROLE)
+        if DetailDialog(self, tid).exec():
+            self.refresh()
+
+    def delete_selected(self):
+        tree = self.current_tree()
+        ids = tree.selected_ids()
+        if not ids:
+            return
+        total = len(ids) + sum(len(self.db.descendants(i)) for i in ids)
+        names = ", ".join(f"'{self._tasks[i]['task']}'" for i in ids[:3]) + ("…" if len(ids) > 3 else "")
+        msg = f"Delete {names}"
+        if total > len(ids):
+            msg += f"\nincluding {total - len(ids)} subtask(s)"
+        msg += "?\nThis cannot be undone."
+        if QMessageBox.question(self, "Delete tasks", msg) == QMessageBox.StandardButton.Yes:
+            self.db.delete_tasks(ids)
+            self.refresh(select_ids=[])
+
+    def set_done(self, ids, done):
+        for tid in ids:
+            self.db.set_done(tid, done)
+        self.refresh(select_ids=[] if done else ids,
+                     tree_for_select=self.active_tree if not done else None)
+        what = "Done" if done else "Active"
+        self.statusBar().showMessage(f"Moved {len(ids)} task(s) to {what}", 4000)
+
+    def toggle_done_selected(self):
+        tree = self.current_tree()
+        ids = tree.selected_ids()
+        if ids:
+            self.set_done(ids, not tree.done_mode)
+
+    def move_selected(self, direction):
+        tree = self.active_tree
+        if direction in ("up", "down") and self._is_sorted():
+            self.set_manual_order()
+            self.statusBar().showMessage("Switched to manual order", 3000)
+        items = tree.selected_top_items()
+        if not items:
+            return
+        ids_all = [it.data(0, ID_ROLE) for it in items]
+        groups: dict = {}
+        for it in items:
+            groups.setdefault(it.parent().data(0, ID_ROLE) if it.parent() else None, []).append(it)
+        moved = False
+        for group in groups.values():
+            parent_item = group[0].parent()
+            parent_id = parent_item.data(0, ID_ROLE) if parent_item else None
+            count = parent_item.childCount() if parent_item else tree.topLevelItemCount()
+            sib = (lambda i: parent_item.child(i)) if parent_item else tree.topLevelItem
+            index = (lambda it: parent_item.indexOfChild(it)) if parent_item else tree.indexOfTopLevelItem
+            ids = [it.data(0, ID_ROLE) for it in group]
+            first, last = index(group[0]), index(group[-1])
+            if direction == "up":
+                if first <= 0:
+                    continue
+                anchor = sib(first - 1).data(0, ID_ROLE)
+                moved |= self.db.move_tasks(ids, parent_id, anchor, "before")
+            elif direction == "down":
+                if last >= count - 1:
+                    continue
+                anchor = sib(last + 1).data(0, ID_ROLE)
+                moved |= self.db.move_tasks(ids, parent_id, anchor, "after")
+            elif direction == "right":   # become subtasks of the task above
+                if first <= 0:
+                    continue
+                new_parent = sib(first - 1).data(0, ID_ROLE)
+                self.db.set_expanded([new_parent], True)
+                moved |= self.db.move_tasks(ids, new_parent, None, "end")
+            elif direction == "left":    # become peers of their parent
+                if parent_item is None:
+                    continue
+                grand = self._tasks[parent_id]["parent_id"]
+                moved |= self.db.move_tasks(ids, grand, parent_id, "after")
+        if moved:
+            self.refresh(select_ids=ids_all, tree_for_select=tree)
+
+    def on_drop(self, ids, target_id, mode):
+        if not ids:
+            return
+        if mode in ("before", "after") and self._is_sorted():
+            self.settings["sort_col"] = -1
+            self.save_settings()
+            self.statusBar().showMessage("Switched to manual order", 3000)
+        if mode == "into":
+            ok = self.db.move_tasks(ids, target_id, None, "end")
+            if ok:
+                self.db.set_expanded([target_id], True)
+        elif mode in ("before", "after"):
+            parent = self._tasks[target_id]["parent_id"]
+            ok = self.db.move_tasks(ids, parent, target_id, mode)
+        else:
+            ok = self.db.move_tasks(ids, None, None, "end")
+        if not ok:
+            self.statusBar().showMessage("A task can't be moved into itself or its own subtasks.", 5000)
+        self.refresh(select_ids=ids, tree_for_select=self.active_tree)
+
+    # ================================================================ close
+    def closeEvent(self, e):
+        self._save_widths()
+        self.db.set_setting("window_geometry", bytes(self.saveGeometry().toBase64()).decode())
+        super().closeEvent(e)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Task List")
+    ap.add_argument("--db", default=os.path.join(APP_DIR, "tasklist.db"),
+                    help="SQLite database file (created if missing)")
+    args, qt_args = ap.parse_known_args()
+    set_windows_app_id()
+    app = QApplication([sys.argv[0]] + qt_args)
+    app.setApplicationName("Task List")
+    app.setStyle("Fusion")
+    app.setWindowIcon(app_icon())      # used by the main window and every dialog
+    db = Database(args.db)
+    win = MainWindow(db)
+    win.show()
+    rc = app.exec()
+    db.close()
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,930 @@
+"""Task detail dialog and Settings dialog."""
+from __future__ import annotations
+
+import copy
+import os
+import re
+import tempfile
+
+from PySide6.QtCore import QUrl, Qt, Signal
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QKeySequence,
+                           QShortcut, QTextCharFormat, QTextListFormat)
+from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QCompleter,
+                               QDialog, QDialogButtonBox, QFileDialog,
+                               QFontComboBox, QFormLayout, QGridLayout,
+                               QGroupBox, QHBoxLayout, QInputDialog, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem,
+                               QMessageBox, QPushButton, QSpinBox, QSplitter,
+                               QTabWidget, QTextEdit, QToolButton, QVBoxLayout,
+                               QWidget)
+
+from widgets import (ICON_ATTACH as ICON_ATT, FileDropList, NullableDateEdit,
+                     PrioritySpin, make_lookup_combo)
+
+DEFAULT_SETTINGS = {
+    "app_name": "My Task List",
+    "font_family": "Segoe UI",
+    "font_size": 9,
+    "ui_font_size": 9,
+    "banner_font_size": 14,
+    "notes_font_size": 10,
+    "row_padding": 1,
+    "indentation": 16,
+    "alt_rows": True,
+    "row_lines": False,
+    "strike_done": True,
+    "date_format": "yyyy-MM-dd",
+    "default_category": "Task",
+    "colors": {
+        "banner_bg": "#2b4c7e",
+        "banner_fg": "#ffffff",
+        "window_bg": "#f3f4f6",
+        "window_fg": "#1f2328",
+        "list_bg": "#ffffff",
+        "list_fg": "#1f2328",
+        "alt_bg": "#f6f8fb",
+        "sel_bg": "#cfe0fb",
+        "sel_fg": "#0b1d3a",
+        "header_bg": "#e4e8ee",
+        "header_fg": "#1f2328",
+        "row_line": "#e6e8eb",
+        "done_fg": "#8a8f98",
+        "overdue_fg": "#c62828",
+        "followup_fg": "#d17a00",
+        "link_fg": "#1a5fb4",
+    },
+    "column_widths": None,
+    "sort_col": -1,
+    "sort_desc": False,
+}
+
+COLOR_LABELS = [
+    ("banner_bg", "Banner background"), ("banner_fg", "Banner text"),
+    ("window_bg", "Window background"), ("window_fg", "Window text"),
+    ("list_bg", "List background"), ("list_fg", "List text"),
+    ("alt_bg", "Alternate row background"), ("row_line", "Row separator line"),
+    ("sel_bg", "Selection background"), ("sel_fg", "Selection text"),
+    ("header_bg", "Column header background"), ("header_fg", "Column header text"),
+    ("done_fg", "Done task text"), ("overdue_fg", "Overdue CompleteBy"),
+    ("followup_fg", "FollowUp due"), ("link_fg", "Hyperlinks"),
+]
+
+APPEARANCE_KEYS = ["font_family", "font_size", "ui_font_size", "banner_font_size",
+                   "notes_font_size", "row_padding", "indentation", "alt_rows",
+                   "row_lines", "strike_done", "colors"]
+
+URL_RE = re.compile(r"(https?://\S+|file:///\S+|mailto:\S+|www\.\S+)", re.I)
+
+
+def merged_settings(stored: dict | None) -> dict:
+    s = copy.deepcopy(DEFAULT_SETTINGS)
+    if stored:
+        for k, v in stored.items():
+            if k == "colors" and isinstance(v, dict):
+                s["colors"].update(v)
+            else:
+                s[k] = v
+    return s
+
+
+def chars_width(widget, n: int) -> int:
+    return widget.fontMetrics().averageCharWidth() * n
+
+
+def ask_text(parent, title, label, text="", multiline=False):
+    dlg = QInputDialog(parent)
+    dlg.setWindowTitle(title)
+    dlg.setLabelText(label)
+    dlg.setTextValue(text)
+    if multiline:
+        dlg.setOption(QInputDialog.InputDialogOption.UsePlainTextEditForTextInput)
+    dlg.setMinimumWidth(chars_width(parent, 100))
+    if dlg.exec() == QDialog.DialogCode.Accepted:
+        return dlg.textValue()
+    return None
+
+
+def url_target(text: str) -> str | None:
+    m = URL_RE.search(text)
+    if m:
+        u = m.group(1).rstrip(").,;'\"")
+        return "https://" + u if u.lower().startswith("www.") else u
+    t = text.strip()
+    if t and " " not in t and "." in t:
+        return "https://" + t
+    if t and os.path.exists(t):
+        return QUrl.fromLocalFile(t).toString()
+    return None
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
+
+
+# ====================================================================== notes
+class NotesEdit(QTextEdit):
+    """Rich-text editor; Ctrl+click opens hyperlinks."""
+
+    def mouseReleaseEvent(self, e):
+        anchor = self.anchorAt(e.position().toPoint())
+        if anchor and e.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                       | Qt.KeyboardModifier.MetaModifier):
+            QDesktopServices.openUrl(QUrl(anchor))
+            return
+        super().mouseReleaseEvent(e)
+
+    def mouseMoveEvent(self, e):
+        anchor = self.anchorAt(e.position().toPoint())
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if anchor
+                                  else Qt.CursorShape.IBeamCursor)
+        super().mouseMoveEvent(e)
+
+
+class NotesPanel(QWidget):
+    def __init__(self, parent, font_size: int, link_color: str):
+        super().__init__(parent)
+        self.link_color = link_color
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        bar = QHBoxLayout()
+        bar.setSpacing(2)
+        self.edit = NotesEdit(self)
+        self.edit.setAcceptRichText(True)
+        self.edit.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.edit.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        f = self.edit.font()
+        f.setPointSize(font_size)
+        self.edit.setFont(f)
+        self.edit.document().setDefaultFont(f)
+        self.edit.setPlaceholderText("Notes… (Ctrl+click a link to open it)")
+
+        def tb(text, tip, slot, checkable=False, bold=False, italic=False, underline=False):
+            b = QToolButton(self)
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCheckable(checkable)
+            bf = b.font()
+            bf.setBold(bold)
+            bf.setItalic(italic)
+            bf.setUnderline(underline)
+            b.setFont(bf)
+            b.clicked.connect(slot)
+            bar.addWidget(b)
+            return b
+
+        self.b_bold = tb("B", "Bold (Ctrl+B)", self._bold, True, bold=True)
+        self.b_ital = tb("I", "Italic (Ctrl+I)", self._italic, True, italic=True)
+        self.b_und = tb("U", "Underline (Ctrl+U)", self._underline, True, underline=True)
+        tb("S̶", "Strike-through", self._strike)
+        tb("• List", "Bulleted list", lambda: self._list(QTextListFormat.Style.ListDisc))
+        tb("1. List", "Numbered list", lambda: self._list(QTextListFormat.Style.ListDecimal))
+        tb("A̲", "Text colour", self._color)
+        tb("▓", "Highlight colour", self._highlight)
+        self.size_box = QComboBox(self)
+        self.size_box.setToolTip("Font size")
+        self.size_box.addItems([str(s) for s in (8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36)])
+        self.size_box.setCurrentText(str(font_size))
+        self.size_box.textActivated.connect(self._size)
+        bar.addWidget(self.size_box)
+        tb("\U0001F517 Link", "Insert / make hyperlink", self._link)
+        tb("Clear", "Clear formatting of selection", self._clear)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+        lay.addWidget(self.edit, 1)
+
+        for seq, fn in (("Ctrl+B", self._bold_toggle), ("Ctrl+I", self._ital_toggle),
+                        ("Ctrl+U", self._und_toggle)):
+            sc = QShortcut(QKeySequence(seq), self.edit)
+            sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+            sc.activated.connect(fn)
+        self.edit.currentCharFormatChanged.connect(self._sync_buttons)
+
+    def _merge(self, fmt: QTextCharFormat):
+        self.edit.mergeCurrentCharFormat(fmt)
+        self.edit.setFocus()
+
+    def _bold(self):
+        f = QTextCharFormat()
+        f.setFontWeight(700 if self.b_bold.isChecked() else 400)
+        self._merge(f)
+
+    def _italic(self):
+        f = QTextCharFormat()
+        f.setFontItalic(self.b_ital.isChecked())
+        self._merge(f)
+
+    def _underline(self):
+        f = QTextCharFormat()
+        f.setFontUnderline(self.b_und.isChecked())
+        self._merge(f)
+
+    def _bold_toggle(self):
+        self.b_bold.toggle()
+        self._bold()
+
+    def _ital_toggle(self):
+        self.b_ital.toggle()
+        self._italic()
+
+    def _und_toggle(self):
+        self.b_und.toggle()
+        self._underline()
+
+    def _strike(self):
+        f = QTextCharFormat()
+        f.setFontStrikeOut(not self.edit.currentCharFormat().fontStrikeOut())
+        self._merge(f)
+
+    def _list(self, style):
+        cur = self.edit.textCursor()
+        lst = cur.currentList()
+        if lst and lst.format().style() == style:
+            # remove list formatting
+            bf = cur.blockFormat()
+            for i in range(lst.count() - 1, -1, -1):
+                lst.remove(lst.item(i))
+            bf.setIndent(0)
+            cur.setBlockFormat(bf)
+        else:
+            lf = QTextListFormat()
+            lf.setStyle(style)
+            cur.createList(lf)
+        self.edit.setFocus()
+
+    def _color(self):
+        c = QColorDialog.getColor(self.edit.textColor(), self, "Text colour")
+        if c.isValid():
+            f = QTextCharFormat()
+            f.setForeground(c)
+            self._merge(f)
+
+    def _highlight(self):
+        c = QColorDialog.getColor(QColor("#fff59d"), self, "Highlight colour")
+        if c.isValid():
+            f = QTextCharFormat()
+            f.setBackground(c)
+            self._merge(f)
+
+    def _size(self, text):
+        try:
+            sz = float(text)
+        except ValueError:
+            return
+        f = QTextCharFormat()
+        f.setFontPointSize(sz)
+        self._merge(f)
+
+    def _link(self):
+        cur = self.edit.textCursor()
+        sel = cur.selectedText()
+        url = ask_text(self, "Hyperlink", "URL:", sel if URL_RE.match(sel or "") else "https://")
+        if not url:
+            return
+        label = sel or url
+        cur.insertHtml(f'<a href="{url}" style="color:{self.link_color}">{label}</a>&nbsp;')
+        self.edit.setFocus()
+
+    def _clear(self):
+        cur = self.edit.textCursor()
+        if cur.hasSelection():
+            cur.setCharFormat(QTextCharFormat())
+        else:
+            self.edit.setCurrentCharFormat(QTextCharFormat())
+        self.edit.setFocus()
+
+    def _sync_buttons(self, fmt: QTextCharFormat):
+        self.b_bold.setChecked(int(fmt.fontWeight()) >= 600)
+        self.b_ital.setChecked(fmt.fontItalic())
+        self.b_und.setChecked(fmt.fontUnderline())
+        if fmt.fontPointSize() > 0:
+            self.size_box.setCurrentText(str(int(fmt.fontPointSize())))
+
+    # data
+    def set_html(self, html: str):
+        if html:
+            self.edit.setHtml(html)
+        else:
+            self.edit.clear()
+
+    def html(self) -> str:
+        return self.edit.toHtml() if self.edit.toPlainText().strip() else ""
+
+    def plain(self) -> str:
+        return self.edit.toPlainText().strip()
+
+
+# ====================================================================== detail
+class DetailDialog(QDialog):
+    VISIBLE_ROWS = 5
+
+    def __init__(self, win, task_id=None, parent_id=None, after_id=None, defaults=None):
+        super().__init__(win)
+        self.win = win
+        self.db = win.db
+        self.task_id = task_id
+        self.parent_id = parent_id
+        self.after_id = after_id
+        s = win.settings
+        self.link_color = s["colors"]["link_fg"]
+        t = self.db.get_task(task_id) if task_id else None
+        t = t or dict(defaults or {})
+        self.setWindowTitle(("Edit task" if task_id else "New task") +
+                            (f" – {t.get('task')}" if t.get("task") else ""))
+        self.setSizeGripEnabled(True)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(6)
+
+        # ---------------- fields
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(4)
+        self.context = make_lookup_combo(self, self.db.get_lookup("context"), t.get("context", ""))
+        self.priority = PrioritySpin(self)
+        self.priority.set_priority(t.get("priority"))
+        self.category = make_lookup_combo(self, self.db.get_lookup("category"),
+                                          t.get("category") or s["default_category"])
+        self.verb = make_lookup_combo(self, self.db.get_lookup("verb"), t.get("verb", ""))
+        self.task = QLineEdit(t.get("task", ""), self)
+        self.task.setPlaceholderText("What needs to be done?")
+        self.followup = NullableDateEdit(self, s["date_format"])
+        self.followup.set_iso(t.get("followup", ""))
+        self.complete_by = NullableDateEdit(self, s["date_format"])
+        self.complete_by.set_iso(t.get("complete_by", ""))
+        self.assigned = QLineEdit(t.get("assigned_to", ""), self)
+        comp = QCompleter(self.db.distinct_values("assigned_to"), self.assigned)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.assigned.setCompleter(comp)
+
+        def lab(text):
+            l = QLabel(text, self)
+            l.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            return l
+
+        def date_box(edit):
+            w = QWidget(self)
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(2)
+            h.addWidget(edit, 1)
+            b = QToolButton(w)
+            b.setText("✕")
+            b.setToolTip("Clear date")
+            b.clicked.connect(edit.clear_date)
+            h.addWidget(b)
+            return w
+
+        grid.addWidget(lab("Context"), 0, 0)
+        grid.addWidget(self.context, 0, 1)
+        grid.addWidget(lab("Priority"), 0, 2)
+        grid.addWidget(self.priority, 0, 3)
+        grid.addWidget(lab("Category"), 0, 4)
+        grid.addWidget(self.category, 0, 5)
+        grid.addWidget(lab("Verb"), 0, 6)
+        grid.addWidget(self.verb, 0, 7)
+        grid.addWidget(lab("Task"), 1, 0)
+        grid.addWidget(self.task, 1, 1, 1, 7)
+        grid.addWidget(lab("FollowUp"), 2, 0)
+        grid.addWidget(date_box(self.followup), 2, 1)
+        grid.addWidget(lab("CompleteBy"), 2, 2)
+        grid.addWidget(date_box(self.complete_by), 2, 3)
+        grid.addWidget(lab("Assigned To"), 2, 4)
+        grid.addWidget(self.assigned, 2, 5, 1, 3)
+        for c in (1, 3, 5, 7):
+            grid.setColumnStretch(c, 1)
+        root.addLayout(grid)
+
+        # ---------------- notes / urls / attachments
+        split = QSplitter(Qt.Orientation.Vertical, self)
+        split.setChildrenCollapsible(False)
+
+        g_notes = QGroupBox("Notes", self)
+        vl = QVBoxLayout(g_notes)
+        vl.setContentsMargins(6, 4, 6, 6)
+        self.notes = NotesPanel(g_notes, s["notes_font_size"], self.link_color)
+        self.notes.set_html(t.get("notes_html", ""))
+        self.notes.edit.setMinimumHeight(self.notes.edit.fontMetrics().lineSpacing() * 6)
+        vl.addWidget(self.notes)
+        split.addWidget(g_notes)
+
+        # URLs
+        g_urls = QGroupBox("URLs", self)
+        hl = QHBoxLayout(g_urls)
+        hl.setContentsMargins(6, 4, 6, 6)
+        self.url_list = QListWidget(g_urls)
+        self.url_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.url_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.url_list.setToolTip("Double-click to open")
+        self.url_list.itemDoubleClicked.connect(lambda it: self._open_url(it.text()))
+        self.url_list.setMinimumHeight(self._rows_height(self.url_list))
+        hl.addWidget(self.url_list, 1)
+        hl.addLayout(self._button_column([
+            ("Add…", self._add_url), ("Edit…", self._edit_url),
+            ("Open", self._open_selected_url), ("Remove", self._remove_url),
+            ("▲", lambda: self._shift(self.url_list, -1)),
+            ("▼", lambda: self._shift(self.url_list, 1))]))
+        for u in (self.db.get_urls(task_id) if task_id else []):
+            self._append_url(u)
+        split.addWidget(g_urls)
+
+        # Attachments
+        g_att = QGroupBox("Attachments (stored in the database – drop files here)", self)
+        hl = QHBoxLayout(g_att)
+        hl.setContentsMargins(6, 4, 6, 6)
+        self.att_list = QListWidget(g_att)
+        self.att_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.att_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.att_list.setToolTip("Double-click to open")
+        self.att_list.itemDoubleClicked.connect(lambda it: self._open_attachment(it))
+        self.att_list.setMinimumHeight(self._rows_height(self.att_list))
+        FileDropList.install(self.att_list, self._add_files)
+        hl.addWidget(self.att_list, 1)
+        hl.addLayout(self._button_column([
+            ("Add…", self._add_attachment), ("Open", self._open_selected_attachment),
+            ("Save As…", self._save_attachment), ("Remove", self._remove_attachment),
+            ("▲", lambda: self._shift(self.att_list, -1)),
+            ("▼", lambda: self._shift(self.att_list, 1))]))
+        for a in (self.db.list_attachments(task_id) if task_id else []):
+            self._append_attachment({"id": a["id"], "filename": a["filename"],
+                                     "size": a["size"], "data": None})
+        split.addWidget(g_att)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        split.setStretchFactor(2, 1)
+        root.addWidget(split, 1)
+
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                              | QDialogButtonBox.StandardButton.Cancel, self)
+        bb.accepted.connect(self._save)
+        bb.rejected.connect(self.reject)
+        root.addWidget(bb)
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save)
+
+        # at least ~100 characters wide for notes / URLs / attachments
+        self.setMinimumWidth(chars_width(self.url_list, 100) + 160)
+        self.resize(max(self.minimumWidth(), chars_width(self, 120)), 760)
+        self.task.setFocus()
+
+    # ---- helpers
+    def _rows_height(self, lw: QListWidget) -> int:
+        row = lw.fontMetrics().height() + 6
+        return row * self.VISIBLE_ROWS + 2 * lw.frameWidth() + 2
+
+    def _button_column(self, specs):
+        v = QVBoxLayout()
+        v.setSpacing(3)
+        for text, slot in specs:
+            b = QPushButton(text, self)
+            b.setAutoDefault(False)
+            b.clicked.connect(slot)
+            v.addWidget(b)
+        v.addStretch(1)
+        return v
+
+    @staticmethod
+    def _shift(lw: QListWidget, delta: int):
+        row = lw.currentRow()
+        new = row + delta
+        if row < 0 or new < 0 or new >= lw.count():
+            return
+        it = lw.takeItem(row)
+        lw.insertItem(new, it)
+        lw.setCurrentRow(new)
+
+    # ---- URLs
+    def _style_url_item(self, it, text):
+        it.setText(text)
+        is_link = bool(url_target(text))
+        f = it.font()
+        f.setUnderline(is_link)
+        it.setFont(f)
+        if is_link:
+            it.setForeground(QColor(self.link_color))
+        else:
+            it.setData(Qt.ItemDataRole.ForegroundRole, None)
+        it.setToolTip(text)
+
+    def _append_url(self, text):
+        it = QListWidgetItem()
+        self._style_url_item(it, text)
+        self.url_list.addItem(it)
+
+    def _add_url(self):
+        txt = ask_text(self, "Add URLs", "One URL (or text with a link) per line:", "", True)
+        if txt:
+            for line in txt.splitlines():
+                if line.strip():
+                    self._append_url(line.strip())
+
+    def _edit_url(self):
+        it = self.url_list.currentItem()
+        if not it:
+            return
+        txt = ask_text(self, "Edit URL", "URL / text:", it.text())
+        if txt is not None and txt.strip():
+            self._style_url_item(it, txt.strip())
+
+    def _remove_url(self):
+        for it in self.url_list.selectedItems():
+            self.url_list.takeItem(self.url_list.row(it))
+
+    def _open_url(self, text):
+        target = url_target(text)
+        if target:
+            QDesktopServices.openUrl(QUrl(target))
+        else:
+            QMessageBox.information(self, "Open URL", "No link found in this entry.")
+
+    def _open_selected_url(self):
+        for it in self.url_list.selectedItems():
+            self._open_url(it.text())
+
+    # ---- attachments
+    def _append_attachment(self, rec):
+        it = QListWidgetItem(f"{ICON_ATT} {rec['filename']}    ({human_size(rec['size'])})")
+        it.setData(Qt.ItemDataRole.UserRole, rec)
+        it.setToolTip(rec["filename"])
+        self.att_list.addItem(it)
+
+    def _add_files(self, paths):
+        for p in paths:
+            if not os.path.isfile(p):
+                continue
+            size = os.path.getsize(p)
+            if size > 50 * 1024 * 1024:
+                r = QMessageBox.question(
+                    self, "Large file",
+                    f"{os.path.basename(p)} is {human_size(size)}. Store it in the database anyway?")
+                if r != QMessageBox.StandardButton.Yes:
+                    continue
+            with open(p, "rb") as fh:
+                data = fh.read()
+            self._append_attachment({"id": None, "filename": os.path.basename(p),
+                                     "size": len(data), "data": data})
+
+    def _add_attachment(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add attachments")
+        self._add_files(paths)
+
+    def _data_for(self, rec) -> bytes:
+        return rec["data"] if rec.get("data") is not None else self.db.attachment_data(rec["id"])
+
+    def _open_attachment(self, it):
+        rec = it.data(Qt.ItemDataRole.UserRole)
+        folder = os.path.join(tempfile.gettempdir(), "tasklist_attachments")
+        os.makedirs(folder, exist_ok=True)
+        safe = re.sub(r'[\\/:*?"<>|]', "_", rec["filename"])
+        path = os.path.join(folder, f"{rec.get('id') or 'new'}_{safe}")
+        with open(path, "wb") as fh:
+            fh.write(self._data_for(rec))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def _open_selected_attachment(self):
+        for it in self.att_list.selectedItems():
+            self._open_attachment(it)
+
+    def _save_attachment(self):
+        it = self.att_list.currentItem()
+        if not it:
+            return
+        rec = it.data(Qt.ItemDataRole.UserRole)
+        path, _ = QFileDialog.getSaveFileName(self, "Save attachment as", rec["filename"])
+        if path:
+            with open(path, "wb") as fh:
+                fh.write(self._data_for(rec))
+
+    def _remove_attachment(self):
+        items = self.att_list.selectedItems()
+        if not items:
+            return
+        if QMessageBox.question(self, "Remove attachments",
+                                f"Remove {len(items)} attachment(s)?") != QMessageBox.StandardButton.Yes:
+            return
+        for it in items:
+            self.att_list.takeItem(self.att_list.row(it))
+
+    # ---- save
+    def _save(self):
+        name = self.task.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Task", "Please enter the task description.")
+            self.task.setFocus()
+            return
+        fields = {
+            "context": self.context.currentText().strip(),
+            "priority": self.priority.priority(),
+            "category": self.category.currentText().strip(),
+            "task": name,
+            "verb": self.verb.currentText().strip(),
+            "followup": self.followup.iso(),
+            "complete_by": self.complete_by.iso(),
+            "assigned_to": self.assigned.text().strip(),
+            "notes_html": self.notes.html(),
+            "notes_plain": self.notes.plain(),
+        }
+        if self.task_id:
+            self.db.update_task(self.task_id, **fields)
+        else:
+            self.task_id = self.db.add_task(fields, self.parent_id, self.after_id)
+        self.db.set_urls(self.task_id, [self.url_list.item(i).text()
+                                        for i in range(self.url_list.count())])
+        recs = [self.att_list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.att_list.count())]
+        self.db.save_attachments(self.task_id, recs)
+        self.accept()
+
+
+# ==================================================================== settings
+class ColorButton(QPushButton):
+    def __init__(self, color: str, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(90)
+        self.set_color(color)
+        self.clicked.connect(self._pick)
+
+    def set_color(self, color: str):
+        self.color = QColor(color).name()
+        fg = "#000000" if QColor(color).lightness() > 128 else "#ffffff"
+        self.setText(self.color)
+        self.setStyleSheet(f"QPushButton {{ background:{self.color}; color:{fg};"
+                           f" border:1px solid #888; padding:2px; }}")
+
+    def _pick(self):
+        c = QColorDialog.getColor(QColor(self.color), self, "Choose colour")
+        if c.isValid():
+            self.set_color(c.name())
+
+
+class ListEditor(QGroupBox):
+    """Add / edit / delete / reorder the entries of a lookup list."""
+
+    def __init__(self, title, names, parent=None):
+        super().__init__(title, parent)
+        lay = QHBoxLayout(self)
+        self.lw = QListWidget(self)
+        for n in names:
+            it = QListWidgetItem(n)
+            it.setData(Qt.ItemDataRole.UserRole, n)   # original name -> detect renames
+            self.lw.addItem(it)
+        self.lw.itemDoubleClicked.connect(lambda _: self._edit())
+        lay.addWidget(self.lw, 1)
+        v = QVBoxLayout()
+        for text, slot in (("Add…", self._add), ("Edit…", self._edit), ("Delete", self._delete),
+                           ("▲ Up", lambda: DetailDialog._shift(self.lw, -1)),
+                           ("▼ Down", lambda: DetailDialog._shift(self.lw, 1))):
+            b = QPushButton(text, self)
+            b.setAutoDefault(False)
+            b.clicked.connect(slot)
+            v.addWidget(b)
+        v.addStretch(1)
+        lay.addLayout(v)
+
+    def _names(self):
+        return [self.lw.item(i).text() for i in range(self.lw.count())]
+
+    def _add(self):
+        singular = {"Contexts": "context", "Categories": "category", "Verbs": "verb"}.get(self.title(), "entry")
+        name, ok = QInputDialog.getText(self, "Add", f"New {singular}:")
+        name = name.strip()
+        if ok and name and name not in self._names():
+            it = QListWidgetItem(name)
+            it.setData(Qt.ItemDataRole.UserRole, None)
+            self.lw.addItem(it)
+            self.lw.setCurrentItem(it)
+
+    def _edit(self):
+        it = self.lw.currentItem()
+        if not it:
+            return
+        name, ok = QInputDialog.getText(self, "Edit", "Name:", QLineEdit.EchoMode.Normal, it.text())
+        name = name.strip()
+        if ok and name and (name == it.text() or name not in self._names()):
+            it.setText(name)
+
+    def _delete(self):
+        it = self.lw.currentItem()
+        if it and QMessageBox.question(
+                self, "Delete", f"Delete '{it.text()}' from the list?\n"
+                "(Existing tasks keep their current value.)") == QMessageBox.StandardButton.Yes:
+            self.lw.takeItem(self.lw.row(it))
+
+    def result(self):
+        names, renames = [], {}
+        for i in range(self.lw.count()):
+            it = self.lw.item(i)
+            names.append(it.text())
+            orig = it.data(Qt.ItemDataRole.UserRole)
+            if orig and orig != it.text():
+                renames[orig] = it.text()
+        return names, renames
+
+
+class SettingsDialog(QDialog):
+    resetColumnsRequested = Signal()
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.db = win.db
+        self.setWindowTitle("Settings")
+        s = win.settings
+        root = QVBoxLayout(self)
+        tabs = QTabWidget(self)
+        root.addWidget(tabs, 1)
+
+        # ---------- General
+        gen = QWidget()
+        fl = QFormLayout(gen)
+        self.app_name = QLineEdit(s["app_name"])
+        fl.addRow("Application name (top banner):", self.app_name)
+        self.banner_size = QSpinBox()
+        self.banner_size.setRange(8, 40)
+        self.banner_size.setValue(s["banner_font_size"])
+        fl.addRow("Banner font size:", self.banner_size)
+        self.ui_size = QSpinBox()
+        self.ui_size.setRange(7, 24)
+        self.ui_size.setValue(s["ui_font_size"])
+        fl.addRow("Dialog / button font size:", self.ui_size)
+        self.notes_size = QSpinBox()
+        self.notes_size.setRange(7, 36)
+        self.notes_size.setValue(s["notes_font_size"])
+        fl.addRow("Notes default font size:", self.notes_size)
+        self.date_fmt = QComboBox()
+        self.date_fmt.setEditable(True)
+        self.date_fmt.addItems(["yyyy-MM-dd", "MM/dd/yyyy", "MM/dd/yy", "dd/MM/yyyy",
+                                "dd-MMM-yy", "ddd MMM d", "MMM d, yyyy"])
+        self.date_fmt.setCurrentText(s["date_format"])
+        fl.addRow("Date display format:", self.date_fmt)
+        self.def_cat = QComboBox()
+        self.def_cat.setEditable(True)
+        self.def_cat.addItems(self.db.get_lookup("category"))
+        self.def_cat.setCurrentText(s["default_category"])
+        fl.addRow("Default category for new tasks:", self.def_cat)
+        tabs.addTab(gen, "General")
+
+        # ---------- Appearance
+        app = QWidget()
+        al = QVBoxLayout(app)
+        f2 = QFormLayout()
+        self.font_family = QFontComboBox()
+        self.font_family.setCurrentFont(QFont(s["font_family"]))
+        f2.addRow("Task list font:", self.font_family)
+        self.font_size = QSpinBox()
+        self.font_size.setRange(6, 30)
+        self.font_size.setValue(s["font_size"])
+        f2.addRow("Task list font size:", self.font_size)
+        self.row_pad = QSpinBox()
+        self.row_pad.setRange(0, 12)
+        self.row_pad.setValue(s["row_padding"])
+        self.row_pad.setSuffix(" px")
+        f2.addRow("Row padding (0 = tightest):", self.row_pad)
+        self.indent = QSpinBox()
+        self.indent.setRange(6, 60)
+        self.indent.setValue(s["indentation"])
+        self.indent.setSuffix(" px")
+        f2.addRow("Subtask indentation:", self.indent)
+        self.alt_rows = QCheckBox("Alternate row colours")
+        self.alt_rows.setChecked(s["alt_rows"])
+        self.row_lines = QCheckBox("Separator line between rows")
+        self.row_lines.setChecked(s["row_lines"])
+        self.strike = QCheckBox("Strike through tasks in the Done tab")
+        self.strike.setChecked(s["strike_done"])
+        f2.addRow(self.alt_rows)
+        f2.addRow(self.row_lines)
+        f2.addRow(self.strike)
+        al.addLayout(f2)
+        cg = QGroupBox("Colours")
+        cgl = QGridLayout(cg)
+        self.color_btns = {}
+        for i, (key, label) in enumerate(COLOR_LABELS):
+            r, c = divmod(i, 2)
+            cgl.addWidget(QLabel(label + ":"), r, c * 2)
+            b = ColorButton(s["colors"][key])
+            self.color_btns[key] = b
+            cgl.addWidget(b, r, c * 2 + 1)
+        al.addWidget(cg)
+        presets = QHBoxLayout()
+        presets.addWidget(QLabel("Presets:"))
+        for name in ("Light", "Dark", "Solarized"):
+            b = QPushButton(name)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, n=name: self._preset(n))
+            presets.addWidget(b)
+        rb = QPushButton("Restore default appearance")
+        rb.setAutoDefault(False)
+        rb.clicked.connect(self._restore_defaults)
+        presets.addStretch(1)
+        presets.addWidget(rb)
+        al.addLayout(presets)
+        al.addStretch(1)
+        tabs.addTab(app, "Appearance")
+
+        # ---------- Lists
+        lists = QWidget()
+        ll = QHBoxLayout(lists)
+        self.ed_context = ListEditor("Contexts", self.db.get_lookup("context"))
+        self.ed_category = ListEditor("Categories", self.db.get_lookup("category"))
+        self.ed_verb = ListEditor("Verbs", self.db.get_lookup("verb"))
+        for ed in (self.ed_context, self.ed_category, self.ed_verb):
+            ll.addWidget(ed)
+        tabs.addTab(lists, "Contexts / Categories / Verbs")
+
+        # ---------- Columns
+        cols = QWidget()
+        cl = QVBoxLayout(cols)
+        cl.addWidget(QLabel("Drag the edges of the column headers in the task list to resize columns.\n"
+                            "Widths are remembered between sessions."))
+        rc = QPushButton("Reset column widths")
+        rc.setAutoDefault(False)
+        rc.clicked.connect(self._reset_columns)
+        cl.addWidget(rc, 0, Qt.AlignmentFlag.AlignLeft)
+        rs = QPushButton("Reset sort to manual order")
+        rs.setAutoDefault(False)
+        rs.clicked.connect(lambda: self.win.set_manual_order())
+        cl.addWidget(rs, 0, Qt.AlignmentFlag.AlignLeft)
+        cl.addStretch(1)
+        tabs.addTab(cols, "Columns")
+
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Apply
+                              | QDialogButtonBox.StandardButton.Cancel, self)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        bb.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self._apply)
+        root.addWidget(bb)
+        self.resize(760, 560)
+
+    def _reset_columns(self):
+        self.win.reset_column_widths()
+        QMessageBox.information(self, "Columns", "Column widths have been reset.")
+
+    def _preset(self, name):
+        base = copy.deepcopy(DEFAULT_SETTINGS["colors"])
+        if name == "Dark":
+            base.update({"banner_bg": "#1e2a38", "banner_fg": "#e8eef6", "window_bg": "#22262c",
+                         "window_fg": "#dfe3e8", "list_bg": "#1b1e23", "list_fg": "#e3e6ea",
+                         "alt_bg": "#21252b", "sel_bg": "#2f4f7a", "sel_fg": "#ffffff",
+                         "header_bg": "#2b3038", "header_fg": "#dfe3e8", "row_line": "#2c3037",
+                         "done_fg": "#7d848e", "overdue_fg": "#ff6b6b", "followup_fg": "#ffb74d",
+                         "link_fg": "#6cb6ff"})
+        elif name == "Solarized":
+            base.update({"banner_bg": "#073642", "banner_fg": "#eee8d5", "window_bg": "#eee8d5",
+                         "window_fg": "#586e75", "list_bg": "#fdf6e3", "list_fg": "#586e75",
+                         "alt_bg": "#f5efdc", "sel_bg": "#d9e8e2", "sel_fg": "#073642",
+                         "header_bg": "#e6dfc8", "header_fg": "#586e75", "row_line": "#e8e1cc",
+                         "done_fg": "#93a1a1", "overdue_fg": "#dc322f", "followup_fg": "#cb4b16",
+                         "link_fg": "#268bd2"})
+        for k, b in self.color_btns.items():
+            b.set_color(base[k])
+
+    def _restore_defaults(self):
+        d = DEFAULT_SETTINGS
+        self.font_family.setCurrentFont(QFont(d["font_family"]))
+        self.font_size.setValue(d["font_size"])
+        self.ui_size.setValue(d["ui_font_size"])
+        self.banner_size.setValue(d["banner_font_size"])
+        self.notes_size.setValue(d["notes_font_size"])
+        self.row_pad.setValue(d["row_padding"])
+        self.indent.setValue(d["indentation"])
+        self.alt_rows.setChecked(d["alt_rows"])
+        self.row_lines.setChecked(d["row_lines"])
+        self.strike.setChecked(d["strike_done"])
+        for k, b in self.color_btns.items():
+            b.set_color(d["colors"][k])
+
+    def _apply(self):
+        s = self.win.settings
+        s["app_name"] = self.app_name.text().strip() or DEFAULT_SETTINGS["app_name"]
+        s["banner_font_size"] = self.banner_size.value()
+        s["ui_font_size"] = self.ui_size.value()
+        s["notes_font_size"] = self.notes_size.value()
+        s["date_format"] = self.date_fmt.currentText().strip() or "yyyy-MM-dd"
+        s["default_category"] = self.def_cat.currentText().strip() or "Task"
+        s["font_family"] = self.font_family.currentFont().family()
+        s["font_size"] = self.font_size.value()
+        s["row_padding"] = self.row_pad.value()
+        s["indentation"] = self.indent.value()
+        s["alt_rows"] = self.alt_rows.isChecked()
+        s["row_lines"] = self.row_lines.isChecked()
+        s["strike_done"] = self.strike.isChecked()
+        s["colors"] = {k: b.color for k, b in self.color_btns.items()}
+        for kind, ed in (("context", self.ed_context), ("category", self.ed_category),
+                         ("verb", self.ed_verb)):
+            names, renames = ed.result()
+            for old, new in renames.items():
+                self.db.rename_value(kind, old, new)
+            self.db.set_lookup(kind, names)
+            # re-baseline so a second Apply doesn't repeat renames
+            for i in range(ed.lw.count()):
+                ed.lw.item(i).setData(Qt.ItemDataRole.UserRole, ed.lw.item(i).text())
+        self.win.save_settings()
+        self.win.apply_settings()
+
+    def _ok(self):
+        self._apply()
+        self.accept()

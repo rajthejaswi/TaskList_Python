@@ -1,0 +1,81 @@
+# Task List
+
+A desktop task manager with unlimited nesting. Everything is stored in one SQLite file: tasks, rich-text notes, URLs, attachment contents, lists and settings.
+
+## Install & run
+
+```bash
+pip install -r requirements.txt      # PySide6
+python main.py                        # uses tasklist.db next to main.py
+python main.py --db ~/Documents/work.db   # or any other database file
+```
+
+Python 3.9+ on Windows, macOS or Linux.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `main.py` | Main window, Active/Done tabs, keyboard & drag-drop logic |
+| `widgets.py` | Task tree, inline cell editors, nullable date/priority fields |
+| `dialogs.py` | Task detail screen and Settings screen |
+| `db.py` | SQLite schema and all database operations |
+| `icons/` | Feather app icon (PNG sizes, `app_icon.ico` for Windows, SVG source) |
+
+## Using it
+
+**Adding tasks.** Type in the box at the top and press **Enter**. The new task is added as a **peer** of the highlighted task, directly below it. **Ctrl+Enter** adds it as a **subtask** instead. If nothing is highlighted, it goes to the end of the list. New tasks take the highlighted task's Context, and their Category defaults to *Task*. **New…** (Ctrl+Shift+N) opens the full detail form.
+
+**Editing.** Double-click a task's **name** to open its detail window; to rename it in the list, click the name and press **F2**. Double-click any other cell (or press F2) to edit it in place. Context, Category and Verb use drop-downs. Priority accepts 0.00–99.99, and dates open a calendar. To clear a date, select its text and press Delete. **Enter**, or a double-click on the Task or Info column, opens the detail screen.
+
+**Detail screen.** All fields, plus:
+- **Notes**: rich text with bold, italic, underline, strike, lists, colours, highlight, size and hyperlinks (Ctrl+click opens a link).
+- **URLs**: unlimited entries, with 5 rows visible and a scrollbar after that. Double-click opens an entry. Add accepts several lines at once.
+- **Attachments**: unlimited files, with 5 rows visible and a scrollbar after that. Add a file with **Add…** or by dragging it in. Files are stored inside the database. Use Open or Save As to get them back out.
+- Each section is at least 100 characters wide, and the splitter bars let you resize them.
+
+**Info column.** 📝 n = lines of notes, 🔗 n = URLs, 📎 n = attachments.
+
+**Reorganising (Active tab)**
+
+| Key / action | Effect |
+|---|---|
+| Ctrl+→ | Make the selected task(s) subtasks of the task above |
+| Ctrl+← | Make the selected task(s) peers of their parent |
+| Ctrl+↑ / Ctrl+↓ | Move the selected task(s) up / down |
+| Drag onto a task | Nest the selected task(s) inside it |
+| Drag between tasks | Move them to that spot |
+| Ctrl/Shift+click | Select several tasks |
+
+**Active / Done.** Ticking a task's checkbox (or pressing Space) moves it and all its subtasks to **Done**. Unticking it in Done moves it back to **Active** with all its subtasks. If its parent is still done, it returns under the nearest active parent. The Done tab lists the most recently completed tasks first.
+
+**Sorting.** Click a column header to sort by that column, and click it again to reverse the order. Sorting applies within each level of the tree. **Manual order** returns to your own arrangement. Ctrl+↑/↓ and drag-to-reorder switch back to manual order automatically.
+
+**Columns.** Drag a header edge to resize a column. Widths are saved, and Settings → Columns → *Reset column widths* restores the defaults.
+
+**Settings** (⚙ or Ctrl+,):
+- *General*: application name shown in the banner, banner, dialog and notes font sizes, date format, default category.
+- *Appearance*: list font and size, row padding (0 = tightest), indentation, alternate rows, row lines, strike-through for done tasks, 16 colours, and Light/Dark/Solarized presets.
+- *Contexts / Categories / Verbs*: add, edit (renaming also updates existing tasks), delete and reorder.
+- *Columns*: reset widths or sorting.
+
+Other shortcuts: Ctrl+N jumps to the add box, Ctrl+F jumps to the filter box, and Del deletes (after a confirmation). Overdue CompleteBy dates are shown in red, and FollowUp dates that are due are shown in orange.
+
+On macOS, Ctrl+arrow keys may be taken by Mission Control. Either turn those system shortcuts off, or use ⌘+arrow, which the app also accepts.
+
+## App icon
+
+The window, taskbar and dialogs use the feather icon in `icons/`. To launch the app from a
+desktop shortcut with the same icon:
+
+- **Windows:** right-click the desktop → New → Shortcut. Target: `pythonw.exe "C:\path\to\tasklist\main.py"`.
+  Then open the shortcut's Properties → Change Icon… and pick `icons\app_icon.ico`.
+- **macOS / Linux:** point your launcher or `.desktop` file at `icons/app_icon_512.png`.
+
+### Using your own icon
+Save any square PNG (ideally 256×256 or larger, with a transparent background) as
+**`icons/custom_icon.png`** and restart the app. It replaces the feather in the title bar,
+taskbar, dialogs and banner. The app also creates `icons/custom_icon.ico` from it for Windows
+shortcuts. Delete `custom_icon.png` to go back to the feather.
+
+The feather glyph comes from [Feather Icons](https://feathericons.com) (MIT licence, see `icons/ICON_LICENSE.txt`).

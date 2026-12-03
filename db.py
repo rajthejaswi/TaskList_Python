@@ -1,0 +1,341 @@
+"""SQLite storage layer for the Task List application.
+
+Everything (tasks, notes, URLs, attachment file contents, lookup lists and
+settings) is stored in a single SQLite database file.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import sqlite3
+from typing import Any, Iterable
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id     INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    position      INTEGER NOT NULL DEFAULT 0,
+    context       TEXT    NOT NULL DEFAULT '',
+    priority      REAL,
+    category      TEXT    NOT NULL DEFAULT 'Task',
+    task          TEXT    NOT NULL DEFAULT '',
+    verb          TEXT    NOT NULL DEFAULT '',
+    followup      TEXT    NOT NULL DEFAULT '',
+    complete_by   TEXT    NOT NULL DEFAULT '',
+    assigned_to   TEXT    NOT NULL DEFAULT '',
+    notes_html    TEXT    NOT NULL DEFAULT '',
+    notes_plain   TEXT    NOT NULL DEFAULT '',
+    done          INTEGER NOT NULL DEFAULT 0,
+    expanded      INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT,
+    modified_at   TEXT,
+    completed_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_tasks_parent ON tasks(parent_id, position);
+
+CREATE TABLE IF NOT EXISTS urls (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    position  INTEGER NOT NULL DEFAULT 0,
+    url       TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_urls_task ON urls(task_id, position);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    position  INTEGER NOT NULL DEFAULT 0,
+    filename  TEXT    NOT NULL,
+    size      INTEGER NOT NULL DEFAULT 0,
+    data      BLOB,
+    added_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_att_task ON attachments(task_id, position);
+
+CREATE TABLE IF NOT EXISTS lookups (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind      TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    position  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(kind, name)
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT
+);
+"""
+
+# Editable task fields, in display order.
+TASK_FIELDS = ["context", "priority", "category", "task", "verb",
+               "followup", "complete_by", "assigned_to"]
+_UPDATABLE = set(TASK_FIELDS) | {"notes_html", "notes_plain", "expanded"}
+
+# lookup kind -> task column it feeds
+LOOKUP_COLUMNS = {"context": "context", "category": "category", "verb": "verb"}
+
+DEFAULT_LOOKUPS = {
+    "context": ["Home", "Work", "Personal", "Errands", "Finance"],
+    "category": ["Task", "Project", "Idea", "Meeting", "Reference", "Waiting"],
+    "verb": ["Read", "Email", "Call", "FollowUp", "Review", "Write",
+             "Schedule", "Buy", "Pay", "Plan", "Research"],
+}
+
+
+def _now() -> str:
+    return _dt.datetime.now().isoformat(timespec="seconds")
+
+
+class Database:
+    def __init__(self, path: str):
+        self.path = path
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.executescript(SCHEMA)
+        self._seed()
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+    # ------------------------------------------------------------------ seed
+    def _seed(self):
+        n = self.conn.execute("SELECT COUNT(*) FROM lookups").fetchone()[0]
+        if n == 0:
+            for kind, names in DEFAULT_LOOKUPS.items():
+                self.conn.executemany(
+                    "INSERT INTO lookups(kind, name, position) VALUES (?,?,?)",
+                    [(kind, nm, i) for i, nm in enumerate(names)])
+
+    # ----------------------------------------------------------------- tasks
+    def fetch_all(self) -> list[dict]:
+        """All tasks (without the notes HTML) plus URL/attachment counts."""
+        rows = self.conn.execute(
+            """SELECT t.id, t.parent_id, t.position, t.context, t.priority,
+                      t.category, t.task, t.verb, t.followup, t.complete_by,
+                      t.assigned_to, t.notes_plain, t.done, t.expanded,
+                      t.completed_at,
+                      (SELECT COUNT(*) FROM urls u WHERE u.task_id = t.id) AS n_urls,
+                      (SELECT COUNT(*) FROM attachments a WHERE a.task_id = t.id) AS n_att
+               FROM tasks t
+               ORDER BY t.parent_id, t.position, t.id""").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_task(self, task_id: int) -> dict | None:
+        r = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return dict(r) if r else None
+
+    def parent_of(self, task_id: int) -> int | None:
+        r = self.conn.execute("SELECT parent_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return r[0] if r else None
+
+    def _siblings(self, parent_id: int | None) -> list[int]:
+        return [r[0] for r in self.conn.execute(
+            "SELECT id FROM tasks WHERE parent_id IS ? ORDER BY position, id",
+            (parent_id,))]
+
+    def _renumber(self, ids: list[int]):
+        self.conn.executemany("UPDATE tasks SET position=? WHERE id=?",
+                              [(i, tid) for i, tid in enumerate(ids)])
+
+    def descendants(self, task_id: int) -> list[int]:
+        return [r[0] for r in self.conn.execute(
+            """WITH RECURSIVE sub(id) AS (
+                   SELECT id FROM tasks WHERE parent_id = ?
+                   UNION ALL
+                   SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id)
+               SELECT id FROM sub""", (task_id,))]
+
+    def add_task(self, fields: dict, parent_id: int | None = None,
+                 after_id: int | None = None) -> int:
+        data = {k: v for k, v in fields.items() if k in _UPDATABLE}
+        data.setdefault("category", "Task")
+        for k in TASK_FIELDS:
+            if k != "priority":
+                data[k] = data.get(k) or ""
+        now = _now()
+        cols = list(data) + ["parent_id", "created_at", "modified_at"]
+        vals = list(data.values()) + [parent_id, now, now]
+        cur = self.conn.execute(
+            f"INSERT INTO tasks({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
+        new_id = cur.lastrowid
+        sibs = [s for s in self._siblings(parent_id) if s != new_id]
+        idx = sibs.index(after_id) + 1 if after_id in sibs else len(sibs)
+        sibs.insert(idx, new_id)
+        self._renumber(sibs)
+        self.conn.commit()
+        return new_id
+
+    def update_task(self, task_id: int, **fields):
+        data = {k: v for k, v in fields.items() if k in _UPDATABLE}
+        if not data:
+            return
+        for k in TASK_FIELDS:
+            if k in data and k != "priority" and data[k] is None:
+                data[k] = ""
+        sets = ", ".join(f"{k}=?" for k in data)
+        self.conn.execute(f"UPDATE tasks SET {sets}, modified_at=? WHERE id=?",
+                          list(data.values()) + [_now(), task_id])
+        self.conn.commit()
+
+    def set_expanded(self, ids: Iterable[int], expanded: bool):
+        self.conn.executemany("UPDATE tasks SET expanded=? WHERE id=?",
+                              [(1 if expanded else 0, i) for i in ids])
+        self.conn.commit()
+
+    def delete_tasks(self, ids: Iterable[int]):
+        self.conn.executemany("DELETE FROM tasks WHERE id=?", [(i,) for i in ids])
+        self.conn.commit()
+
+    def move_tasks(self, ids: list[int], new_parent: int | None,
+                   anchor_id: int | None = None, where: str = "end") -> bool:
+        """Move tasks (keeping their subtrees) under new_parent.
+
+        where: 'end' | 'start' | 'before' | 'after' (the last two relative to
+        anchor_id, which must be a child of new_parent).
+        Returns False if the move is impossible (e.g. into its own subtree).
+        """
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return False
+        if new_parent is not None:
+            if new_parent in ids:
+                return False
+            for tid in ids:
+                if new_parent in self.descendants(tid):
+                    return False
+        if anchor_id is not None and anchor_id in ids:
+            return False
+        old_parents = {self.parent_of(t) for t in ids}
+        self.conn.executemany("UPDATE tasks SET parent_id=? WHERE id=?",
+                              [(new_parent, t) for t in ids])
+        sibs = [s for s in self._siblings(new_parent) if s not in ids]
+        if where == "start":
+            idx = 0
+        elif where in ("before", "after") and anchor_id in sibs:
+            idx = sibs.index(anchor_id) + (1 if where == "after" else 0)
+        else:
+            idx = len(sibs)
+        self._renumber(sibs[:idx] + ids + sibs[idx:])
+        for op in old_parents - {new_parent}:
+            self._renumber(self._siblings(op))
+        self.conn.commit()
+        return True
+
+    def set_done(self, task_id: int, done: bool):
+        """Mark a task and all its subtasks done / not done.
+
+        Invariant: an active task never sits under a done parent.  When a task
+        is re-activated beneath a done ancestor it is moved up to the nearest
+        active ancestor (placed right after the branch it came from).
+        """
+        sub = [task_id] + self.descendants(task_id)
+        q = ",".join("?" * len(sub))
+        if done:
+            self.conn.execute(
+                f"UPDATE tasks SET done=1, completed_at=? WHERE done=0 AND id IN ({q})",
+                [_now()] + sub)
+            self.conn.commit()
+            return
+        self.conn.execute(
+            f"UPDATE tasks SET done=0, completed_at=NULL WHERE id IN ({q})", sub)
+        self.conn.commit()
+        # Climb out of any done ancestors.
+        child, parent = task_id, self.parent_of(task_id)
+        top_done = None
+        while parent is not None:
+            p = self.get_task(parent)
+            if not p["done"]:
+                break
+            top_done = parent
+            child, parent = parent, p["parent_id"]
+        if top_done is not None:
+            self.move_tasks([task_id], parent, top_done, "after")
+
+    def distinct_values(self, column: str) -> list[str]:
+        if column not in TASK_FIELDS:
+            return []
+        return [r[0] for r in self.conn.execute(
+            f"SELECT DISTINCT {column} FROM tasks WHERE {column} <> '' ORDER BY {column} COLLATE NOCASE")]
+
+    def counts(self) -> tuple[int, int]:
+        r = self.conn.execute(
+            "SELECT SUM(done=0), SUM(done=1) FROM tasks").fetchone()
+        return (r[0] or 0, r[1] or 0)
+
+    # ------------------------------------------------------------------ urls
+    def get_urls(self, task_id: int) -> list[str]:
+        return [r[0] for r in self.conn.execute(
+            "SELECT url FROM urls WHERE task_id=? ORDER BY position, id", (task_id,))]
+
+    def set_urls(self, task_id: int, urls: list[str]):
+        self.conn.execute("DELETE FROM urls WHERE task_id=?", (task_id,))
+        self.conn.executemany(
+            "INSERT INTO urls(task_id, position, url) VALUES (?,?,?)",
+            [(task_id, i, u) for i, u in enumerate(urls) if u.strip()])
+        self.conn.commit()
+
+    # ----------------------------------------------------------- attachments
+    def list_attachments(self, task_id: int) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT id, filename, size, added_at FROM attachments "
+            "WHERE task_id=? ORDER BY position, id", (task_id,))]
+
+    def attachment_data(self, att_id: int) -> bytes:
+        r = self.conn.execute("SELECT data FROM attachments WHERE id=?", (att_id,)).fetchone()
+        return bytes(r[0]) if r and r[0] is not None else b""
+
+    def save_attachments(self, task_id: int, items: list[dict]):
+        """items: [{'id': existing id or None, 'filename':..., 'data': bytes (new only)}]"""
+        keep = [it["id"] for it in items if it.get("id")]
+        existing = [a["id"] for a in self.list_attachments(task_id)]
+        for aid in existing:
+            if aid not in keep:
+                self.conn.execute("DELETE FROM attachments WHERE id=?", (aid,))
+        for pos, it in enumerate(items):
+            if it.get("id"):
+                self.conn.execute(
+                    "UPDATE attachments SET position=?, filename=? WHERE id=?",
+                    (pos, it["filename"], it["id"]))
+            else:
+                data = it.get("data") or b""
+                cur = self.conn.execute(
+                    "INSERT INTO attachments(task_id, position, filename, size, data, added_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (task_id, pos, it["filename"], len(data), sqlite3.Binary(data), _now()))
+                it["id"] = cur.lastrowid
+        self.conn.commit()
+
+    # --------------------------------------------------------------- lookups
+    def get_lookup(self, kind: str) -> list[str]:
+        return [r[0] for r in self.conn.execute(
+            "SELECT name FROM lookups WHERE kind=? ORDER BY position, id", (kind,))]
+
+    def set_lookup(self, kind: str, names: list[str]):
+        clean = list(dict.fromkeys(n.strip() for n in names if n.strip()))
+        self.conn.execute("DELETE FROM lookups WHERE kind=?", (kind,))
+        self.conn.executemany("INSERT INTO lookups(kind, name, position) VALUES (?,?,?)",
+                              [(kind, n, i) for i, n in enumerate(clean)])
+        self.conn.commit()
+
+    def rename_value(self, kind: str, old: str, new: str):
+        col = LOOKUP_COLUMNS[kind]
+        self.conn.execute(f"UPDATE tasks SET {col}=? WHERE {col}=?", (new, old))
+        self.conn.commit()
+
+    # -------------------------------------------------------------- settings
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        r = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        if r is None:
+            return default
+        try:
+            return json.loads(r[0])
+        except (TypeError, ValueError):
+            return default
+
+    def set_setting(self, key: str, value: Any):
+        self.conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?,?)",
+                          (key, json.dumps(value)))
+        self.conn.commit()
