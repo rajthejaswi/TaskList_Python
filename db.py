@@ -92,7 +92,9 @@ class Database:
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.execute("PRAGMA journal_mode = WAL")
+        # Single-file journal mode: safe for OneDrive/Dropbox sync and for copying the file
+        # to the Android app (WAL mode keeps recent changes in separate -wal/-shm files).
+        self.conn.execute("PRAGMA journal_mode = DELETE")
         self.conn.executescript(SCHEMA)
         self._seed()
         self.conn.commit()

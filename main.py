@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 
 from PySide6.QtCore import QByteArray, QDate, QItemSelectionModel, QTimer, Qt
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLineEdit,
                                QTabWidget, QToolButton, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
+import cloud
 from db import Database
 from dialogs import DetailDialog, SettingsDialog, merged_settings
 from widgets import (CHECK_ROLE, COL_INDEX, COLUMNS, ICON_ATTACH,
@@ -102,9 +104,10 @@ def notes_count(plain: str) -> int:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, db: Database):
+    def __init__(self, db: Database, db_path: str = ""):
         super().__init__()
         self.db = db
+        self.db_path = os.path.abspath(db_path) if db_path else ""
         self.settings = merged_settings(db.get_setting("app_settings"))
         self._loading = False
         self._syncing_widths = False
@@ -718,27 +721,110 @@ class MainWindow(QMainWindow):
         self.refresh(select_ids=ids, tree_for_select=self.active_tree)
 
     # ================================================================ close
+    # ================================================================ database file
+    def update_db_status(self, previous: str = ""):
+        if not hasattr(self, "db_status"):
+            self.db_status = QLabel(self)
+            self.statusBar().addPermanentWidget(self.db_status)
+        where = "OneDrive" if "onedrive" in self.db_path.lower() else (
+            "cloud folder" if cloud.is_in_cloud_folder(self.db_path) else "this computer")
+        self.db_status.setText(f"\U0001F4C1 {os.path.basename(self.db_path)} ({where})")
+        tip = self.db_path
+        if previous:
+            tip += "\n" + previous
+        self.db_status.setToolTip(tip)
+
+    def switch_database(self, path: str, copy_current: bool) -> bool:
+        """Use another database file, optionally copying the current tasks into it first."""
+        path = os.path.abspath(path)
+        if path == self.db_path:
+            return True
+        old = self.db_path
+        self._save_widths()
+        cloud.mark_closed(self.db)
+        self.db.close()
+        try:
+            if copy_current:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                shutil.copy2(old, path)
+            new_db = Database(path)
+        except Exception as ex:   # noqa: BLE001 - show any failure to the user
+            QMessageBox.critical(self, "Database", f"Couldn't use {path}:\n{ex}")
+            self.db = Database(old)
+            cloud.mark_open(self.db, self)
+            return False
+        previous = cloud.last_saved_text(new_db)
+        if not cloud.mark_open(new_db, self):
+            new_db.close()
+            self.db = Database(old)
+            cloud.mark_open(self.db, self)
+            return False
+        self.db, self.db_path = new_db, path
+        cfg = cloud.load_config()
+        cfg["db_path"] = path
+        cloud.save_config(cfg)
+        self.settings = merged_settings(self.db.get_setting("app_settings"))
+        self.apply_settings()
+        self.update_db_status(previous)
+        self.statusBar().showMessage(f"Now using {path}", 6000)
+        return True
+
     def closeEvent(self, e):
         self._save_widths()
         self.db.set_setting("window_geometry", bytes(self.saveGeometry().toBase64()).decode())
+        cloud.mark_closed(self.db)
         super().closeEvent(e)
 
 
 def main():
     ap = argparse.ArgumentParser(description="Task List")
-    ap.add_argument("--db", default=os.path.join(APP_DIR, "tasklist.db"),
-                    help="SQLite database file (created if missing)")
+    ap.add_argument("--db", default=None,
+                    help="SQLite database file (default: the one chosen in Settings, else tasklist.db "
+                         "next to main.py)")
     args, qt_args = ap.parse_known_args()
     set_windows_app_id()
     app = QApplication([sys.argv[0]] + qt_args)
     app.setApplicationName("Task List")
     app.setStyle("Fusion")
     app.setWindowIcon(app_icon())      # used by the main window and every dialog
-    db = Database(args.db)
-    win = MainWindow(db)
+
+    cfg = cloud.load_config()
+    db_path = os.path.abspath(args.db or cfg.get("db_path") or os.path.join(APP_DIR, "tasklist.db"))
+    # A database kept in OneDrive may not be downloaded yet on this computer.
+    while not os.path.exists(db_path) and not args.db and cfg.get("db_path"):
+        box = QMessageBox()
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Task List")
+        box.setText(f"The task database wasn't found:\n{db_path}")
+        box.setInformativeText("If it's in OneDrive, it may still be syncing: wait a moment and press Retry.")
+        retry = box.addButton("Retry", QMessageBox.ButtonRole.AcceptRole)
+        new = box.addButton("Start a new empty list there", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Quit", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is retry:
+            continue
+        if box.clickedButton() is new:
+            os.makedirs(os.path.dirname(db_path), exist_ok=True)
+            break
+        sys.exit(0)
+
+    db = Database(db_path)
+    previous = cloud.last_saved_text(db)
+    if not cloud.mark_open(db):
+        db.close()
+        sys.exit(0)
+    copies = cloud.conflict_copies(db_path)
+    if copies:
+        QMessageBox.information(
+            None, "OneDrive conflict copies",
+            "OneDrive kept these extra copies because the task list was changed in two places:\n\n"
+            + "\n".join(copies) + "\n\nYou're using the main file. To bring tasks back from a copy, "
+            "open it via Settings \u2192 Data \u2192 Open a different database file.")
+    win = MainWindow(db, db_path)
+    win.update_db_status(previous)
     win.show()
     rc = app.exec()
-    db.close()
+    win.db.close()
     sys.exit(rc)
 
 

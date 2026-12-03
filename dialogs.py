@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QCompleter,
                                QTabWidget, QTextEdit, QToolButton, QVBoxLayout,
                                QWidget)
 
+import cloud
 from widgets import (ICON_ATTACH as ICON_ATT, FileDropList, NullableDateEdit,
                      PrioritySpin, make_lookup_combo)
 
@@ -850,6 +851,40 @@ class SettingsDialog(QDialog):
         cl.addStretch(1)
         tabs.addTab(cols, "Columns")
 
+        # ---------- Data (database file / OneDrive)
+        data = QWidget()
+        dl = QVBoxLayout(data)
+        dl.addWidget(QLabel("<b>Database file in use</b>"))
+        self.db_path_label = QLabel(win.db_path or "(unknown)")
+        self.db_path_label.setWordWrap(True)
+        self.db_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        dl.addWidget(self.db_path_label)
+        last = cloud.last_saved_text(self.db)
+        if last:
+            dl.addWidget(QLabel(last))
+        info = QLabel(
+            "To use your tasks on both this computer and the phone app, keep the database in your "
+            "<b>OneDrive</b> folder and link the phone app to the same file "
+            "(phone: Settings \u2192 Data \u2192 Link to OneDrive).<br><br>"
+            "Use one device at a time: close the app here before using the phone, and wait for OneDrive "
+            "to finish syncing. Each app warns you if the other still has the list open.")
+        info.setWordWrap(True)
+        dl.addWidget(info)
+        b_move = QPushButton("Move my tasks to OneDrive\u2026")
+        b_move.setAutoDefault(False)
+        b_move.clicked.connect(self._move_to_onedrive)
+        b_open = QPushButton("Open a different database file\u2026")
+        b_open.setAutoDefault(False)
+        b_open.clicked.connect(self._open_other_db)
+        b_show = QPushButton("Show in folder")
+        b_show.setAutoDefault(False)
+        b_show.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl.fromLocalFile(os.path.dirname(self.win.db_path))))
+        for b in (b_move, b_open, b_show):
+            dl.addWidget(b, 0, Qt.AlignmentFlag.AlignLeft)
+        dl.addStretch(1)
+        tabs.addTab(data, "Data")
+
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                               | QDialogButtonBox.StandardButton.Apply
                               | QDialogButtonBox.StandardButton.Cancel, self)
@@ -858,6 +893,45 @@ class SettingsDialog(QDialog):
         bb.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self._apply)
         root.addWidget(bb)
         self.resize(760, 560)
+
+    def _move_to_onedrive(self):
+        default = os.path.join(cloud.onedrive_folder(), "TaskList", "tasklist.db")
+        try:
+            os.makedirs(os.path.dirname(default), exist_ok=True)
+        except OSError:
+            pass
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save the task database in OneDrive", default, "Task database (*.db)",
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not path:
+            return
+        if not path.lower().endswith(".db"):
+            path += ".db"
+        copy_current = True
+        if os.path.exists(path) and os.path.abspath(path) != os.path.abspath(self.win.db_path):
+            box = QMessageBox(self)
+            box.setWindowTitle("Database already there")
+            box.setText(f"{os.path.basename(path)} already exists in that folder "
+                        "(perhaps saved by the phone app).")
+            use = box.addButton("Use that file", QMessageBox.ButtonRole.AcceptRole)
+            over = box.addButton("Replace it with my tasks here", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is use:
+                copy_current = False
+            elif box.clickedButton() is not over:
+                return
+        if self.win.switch_database(path, copy_current):
+            QMessageBox.information(self, "OneDrive", f"Your task list is now stored in:\n{path}\n\n"
+                                    "On the phone: Settings \u2192 Data \u2192 Link to OneDrive, "
+                                    "then pick this file.")
+            self.accept()
+
+    def _open_other_db(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open task database", os.path.dirname(self.win.db_path),
+                                              "Task database (*.db);;All files (*)")
+        if path and self.win.switch_database(path, copy_current=False):
+            self.accept()
 
     def _reset_columns(self):
         self.win.reset_column_widths()

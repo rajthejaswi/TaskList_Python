@@ -20,6 +20,7 @@ Python 3.9+ on Windows, macOS or Linux.
 | `widgets.py` | Task tree, inline cell editors, nullable date/priority fields |
 | `dialogs.py` | Task detail screen and Settings screen |
 | `db.py` | SQLite schema and all database operations |
+| `cloud.py` | OneDrive location, open/close markers shared with the phone app |
 | `icons/` | Feather app icon (PNG sizes, `app_icon.ico` for Windows, SVG source) |
 
 ## Using it
@@ -79,3 +80,24 @@ taskbar, dialogs and banner. The app also creates `icons/custom_icon.ico` from i
 shortcuts. Delete `custom_icon.png` to go back to the feather.
 
 The feather glyph comes from [Feather Icons](https://feathericons.com) (MIT licence, see `icons/ICON_LICENSE.txt`).
+
+## Using the same tasks on the phone (OneDrive)
+
+1. **Settings → Data → Move my tasks to OneDrive…** and accept the suggested
+   `OneDrive\TaskList\tasklist.db` (or pick another OneDrive folder). The app copies your tasks
+   there and remembers the location, so it opens that file from then on (no `--db` needed).
+2. On the phone app: **Settings → Data → Link to OneDrive file…**. In the picker, tap ☰ → **OneDrive**
+   → TaskList → `tasklist.db`.
+
+**One device at a time.** Close the desktop app before using the phone, and wait for the OneDrive
+icon to show it's up to date. The phone saves to OneDrive whenever you leave the app, and fetches the
+latest copy whenever you open it.
+
+Safety checks:
+- Each app records when it opens and closes the list. If the other device still has it open, you get a
+  warning before continuing.
+- If OneDrive ever keeps conflict copies (e.g. `tasklist-DESKTOP-1234.db`), the app tells you at
+  start-up. You can open one via **Settings → Data → Open a different database file…**.
+- The database uses a single-file journal mode, so OneDrive never syncs it half-written.
+
+The location is saved in `~/.tasklist_config.json`. `python main.py --db PATH` still overrides it.
