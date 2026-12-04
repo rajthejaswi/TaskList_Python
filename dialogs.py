@@ -66,8 +66,8 @@ COLOR_LABELS = [
     ("alt_bg", "Alternate row background"), ("row_line", "Row separator line"),
     ("sel_bg", "Selection background"), ("sel_fg", "Selection text"),
     ("header_bg", "Column header background"), ("header_fg", "Column header text"),
-    ("done_fg", "Done task text"), ("overdue_fg", "Overdue CompleteBy"),
-    ("followup_fg", "FollowUp due"), ("link_fg", "Hyperlinks"),
+    ("done_fg", "Done task text"), ("overdue_fg", "Overdue Deadline"),
+    ("followup_fg", "NextDue reached"), ("link_fg", "Hyperlinks"),
 ]
 
 APPEARANCE_KEYS = ["font_family", "font_size", "ui_font_size", "banner_font_size",
@@ -380,7 +380,7 @@ class DetailDialog(QDialog):
             h.addWidget(b)
             return w
 
-        grid.addWidget(lab("Context"), 0, 0)
+        grid.addWidget(lab("Realm"), 0, 0)
         grid.addWidget(self.context, 0, 1)
         grid.addWidget(lab("Priority"), 0, 2)
         grid.addWidget(self.priority, 0, 3)
@@ -390,11 +390,11 @@ class DetailDialog(QDialog):
         grid.addWidget(self.verb, 0, 7)
         grid.addWidget(lab("Task"), 1, 0)
         grid.addWidget(self.task, 1, 1, 1, 7)
-        grid.addWidget(lab("FollowUp"), 2, 0)
+        grid.addWidget(lab("NextDue"), 2, 0)
         grid.addWidget(date_box(self.followup), 2, 1)
-        grid.addWidget(lab("CompleteBy"), 2, 2)
+        grid.addWidget(lab("Deadline"), 2, 2)
         grid.addWidget(date_box(self.complete_by), 2, 3)
-        grid.addWidget(lab("Assigned To"), 2, 4)
+        grid.addWidget(lab("Assigned"), 2, 4)
         grid.addWidget(self.assigned, 2, 5, 1, 3)
         for c in (1, 3, 5, 7):
             grid.setColumnStretch(c, 1)
@@ -689,7 +689,7 @@ class ListEditor(QGroupBox):
         return [self.lw.item(i).text() for i in range(self.lw.count())]
 
     def _add(self):
-        singular = {"Contexts": "context", "Categories": "category", "Verbs": "verb"}.get(self.title(), "entry")
+        singular = {"Realms": "realm", "Categories": "category", "Verbs": "verb"}.get(self.title(), "entry")
         name, ok = QInputDialog.getText(self, "Add", f"New {singular}:")
         name = name.strip()
         if ok and name and name not in self._names():
@@ -828,12 +828,12 @@ class SettingsDialog(QDialog):
         # ---------- Lists
         lists = QWidget()
         ll = QHBoxLayout(lists)
-        self.ed_context = ListEditor("Contexts", self.db.get_lookup("context"))
+        self.ed_context = ListEditor("Realms", self.db.get_lookup("context"))
         self.ed_category = ListEditor("Categories", self.db.get_lookup("category"))
         self.ed_verb = ListEditor("Verbs", self.db.get_lookup("verb"))
         for ed in (self.ed_context, self.ed_category, self.ed_verb):
             ll.addWidget(ed)
-        tabs.addTab(lists, "Contexts / Categories / Verbs")
+        tabs.addTab(lists, "Realms / Categories / Verbs")
 
         # ---------- Columns
         cols = QWidget()

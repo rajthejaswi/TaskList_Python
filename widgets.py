@@ -4,18 +4,19 @@ from __future__ import annotations
 from PySide6.QtCore import QDate, QEvent, QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QCompleter,
                                QDateEdit, QDoubleSpinBox, QLineEdit,
-                               QStyledItemDelegate, QTreeWidget)
+                               QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+                               QTreeWidget)
 
 # (key, header, default width)
 COLUMNS = [
-    ("context", "Context", 90),
+    ("context", "Realm", 90),
     ("priority", "Priority", 62),
     ("category", "Category", 85),
     ("task", "Task", 380),
     ("verb", "Verb", 85),
-    ("followup", "FollowUp", 92),
-    ("complete_by", "CompleteBy", 92),
-    ("assigned_to", "Assigned To", 110),
+    ("followup", "NextDue", 92),
+    ("complete_by", "Deadline", 92),
+    ("assigned_to", "Assigned", 110),
     ("info", "Info", 120),
 ]
 COL_INDEX = {k: i for i, (k, _, _) in enumerate(COLUMNS)}
@@ -27,6 +28,8 @@ LOOKUP_KEYS = ("context", "category", "verb")
 ID_ROLE = Qt.ItemDataRole.UserRole
 RAW_ROLE = Qt.ItemDataRole.UserRole + 1
 CHECK_ROLE = Qt.ItemDataRole.UserRole + 2
+DEPTH_ROLE = Qt.ItemDataRole.UserRole + 3   # nesting level, used to indent the Category cell
+CATEGORY_COL = COL_INDEX["category"]
 
 NULL_DATE = QDate(1900, 1, 1)
 
@@ -182,6 +185,22 @@ class TaskDelegate(QStyledItemDelegate):
         self.win = win
         self.allow_task_edit = False   # set only while F2 opens an editor on the Task column
 
+    def paint(self, painter, option, index):
+        """Indent the Category cell by the task's nesting level, like the Task column."""
+        depth = index.data(DEPTH_ROLE) if index.column() == CATEGORY_COL else 0
+        if not depth:
+            return super().paint(painter, option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        widget = option.widget
+        style = widget.style() if widget else None
+        if style:   # background/selection across the whole cell first
+            style.drawPrimitive(QStyle.PrimitiveElement.PE_PanelItemViewItem, opt, painter, widget)
+        step = widget.indentation() if widget is not None and hasattr(widget, "indentation") else 20
+        shifted = QStyleOptionViewItem(option)
+        shifted.rect = option.rect.adjusted(min(depth * step, max(0, option.rect.width() - 20)), 0, 0, 0)
+        super().paint(painter, shifted, index)
+
     def createEditor(self, parent, option, index):
         key = COLUMNS[index.column()][0]
         if key == "info":
@@ -244,6 +263,7 @@ class TaskTree(QTreeWidget):
         self.setColumnCount(len(COLUMNS))
         self.setHeaderLabels([h for _, h, _ in COLUMNS])
         self.setTreePosition(TASK_COL)          # indentation & checkbox live in the Task column
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)   # right-click menu (main.py)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setUniformRowHeights(True)

@@ -13,15 +13,17 @@ import sys
 from PySide6.QtCore import QByteArray, QDate, QItemSelectionModel, QTimer, Qt
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QIcon, QImage, QKeySequence,
                            QPainter, QPixmap, QShortcut)
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLineEdit,
-                               QMainWindow, QMessageBox, QPushButton,
+from PySide6.QtWidgets import (QApplication, QCalendarWidget, QDialog,
+                               QDialogButtonBox, QHBoxLayout, QInputDialog,
+                               QLabel, QLineEdit, QMainWindow, QMenu,
+                               QMessageBox, QPushButton,
                                QTabWidget, QToolButton, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
 import cloud
 from db import Database
 from dialogs import DetailDialog, SettingsDialog, merged_settings
-from widgets import (CHECK_ROLE, COL_INDEX, COLUMNS, ICON_ATTACH,
+from widgets import (CATEGORY_COL, CHECK_ROLE, COL_INDEX, COLUMNS, DEPTH_ROLE, ICON_ATTACH,
                      ICON_LINKS, ICON_NOTES, ID_ROLE, INFO_COL, RAW_ROLE,
                      TASK_COL, TaskDelegate, TaskTree, format_value)
 
@@ -97,6 +99,26 @@ def set_windows_app_id():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TaskList.Desktop.App")
         except Exception:
             pass
+
+
+def pick_date(parent, title: str, start_iso: str = "") -> str | None:
+    """Small calendar dialog. Returns an ISO date, or None if cancelled."""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(title)
+    lay = QVBoxLayout(dlg)
+    cal = QCalendarWidget(dlg)
+    cal.setGridVisible(True)
+    start = QDate.fromString(start_iso, Qt.DateFormat.ISODate) if start_iso else QDate()
+    cal.setSelectedDate(start if start.isValid() else QDate.currentDate())
+    lay.addWidget(cal)
+    bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dlg)
+    bb.accepted.connect(dlg.accept)
+    bb.rejected.connect(dlg.reject)
+    cal.activated.connect(lambda _d: dlg.accept())   # double-click / Enter picks the date
+    lay.addWidget(bb)
+    if dlg.exec():
+        return cal.selectedDate().toString("yyyy-MM-dd")
+    return None
 
 
 def notes_count(plain: str) -> int:
@@ -210,11 +232,13 @@ class MainWindow(QMainWindow):
             tree.deleteRequested.connect(self.delete_selected)
             tree.detailsRequested.connect(self.open_details)
             tree.toggleDoneRequested.connect(self.toggle_done_selected)
+            tree.customContextMenuRequested.connect(
+                lambda pos, t=tree: self.show_context_menu(t, pos))
 
         self.statusBar().showMessage(
             "Double-click Task / Enter: details · F2: edit cell (incl. Task name) · Double-click other cells: edit · Space: done/undone · "
             "Ctrl+→ / Ctrl+←: make subtask / peer · Ctrl+↑/↓: move · Del: delete · "
-            "Drag onto a task to nest", 0)
+            "Drag onto a task to nest · Right-click: set fields on selected tasks", 0)
 
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self.focus_quick)
         QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self.new_with_details)
@@ -412,6 +436,8 @@ class MainWindow(QMainWindow):
                 t = tasks[tid]
                 item = QTreeWidgetItem(parent_item if parent_item is not None else tree)
                 self._fill_item(item, t, done)
+                depth = 0 if parent_item is None else (parent_item.data(CATEGORY_COL, DEPTH_ROLE) or 0) + 1
+                item.setData(CATEGORY_COL, DEPTH_ROLE, depth)
                 id_to_item[tid] = item
                 sub = kids(tid)
                 if sub:
@@ -719,6 +745,110 @@ class MainWindow(QMainWindow):
         if not ok:
             self.statusBar().showMessage("A task can't be moved into itself or its own subtasks.", 5000)
         self.refresh(select_ids=ids, tree_for_select=self.active_tree)
+
+    # ================================================================ right-click menu
+    def show_context_menu(self, tree: TaskTree, pos):
+        item = tree.itemAt(pos)
+        if item is None:
+            return
+        if not item.isSelected():   # right-click outside the selection: act on that task alone
+            tree.setCurrentItem(item)
+        ids = [it.data(0, ID_ROLE) for it in tree.selectedItems()]
+        ids = [i for i in ids if i in self._tasks]
+        if not ids:
+            return
+        tasks = [self._tasks[i] for i in ids]
+
+        def common(key):
+            vals = {t.get(key) if t.get(key) not in (None, "") else None for t in tasks}
+            return vals.pop() if len(vals) == 1 else object()   # object() never matches
+
+        menu = QMenu(self)
+        head = menu.addAction(f"{len(ids)} task(s) selected")
+        head.setEnabled(False)
+        menu.addSeparator()
+
+        def lookup_menu(title, key, subtasks=False):
+            sub = menu.addMenu(title)
+            cur = common(key)
+            for name in self.db.get_lookup(key):
+                a = sub.addAction(name)
+                a.setCheckable(True)
+                a.setChecked(name == cur)
+                a.triggered.connect(lambda _=False, v=name: self.bulk_set(tree, ids, key, v, subtasks))
+            sub.addSeparator()
+            sub.addAction("(Clear)").triggered.connect(
+                lambda: self.bulk_set(tree, ids, key, "", subtasks))
+
+        lookup_menu("Set Verb", "verb")
+        lookup_menu("Set Category", "category")
+        lookup_menu("Move to Realm", "context", subtasks=True)
+
+        pr = menu.addMenu("Set Priority")
+        cur = common("priority")
+        for v in (1, 2, 3, 4, 5, 10, 20, 50, 99):
+            a = pr.addAction(f"{v:.2f}")
+            a.setCheckable(True)
+            a.setChecked(cur is not None and isinstance(cur, (int, float)) and float(cur) == v)
+            a.triggered.connect(lambda _=False, v=v: self.bulk_set(tree, ids, "priority", float(v)))
+        pr.addSeparator()
+        pr.addAction("Other…").triggered.connect(lambda: self._ask_priority(tree, ids))
+        pr.addAction("(Clear)").triggered.connect(lambda: self.bulk_set(tree, ids, "priority", None))
+
+        def date_menu(title, key):
+            sub = menu.addMenu(title)
+            today = QDate.currentDate()
+            days_to_monday = (8 - today.dayOfWeek()) % 7 or 7
+            choices = [("Today", today), ("Tomorrow", today.addDays(1)),
+                       ("In 2 days", today.addDays(2)), ("In 3 days", today.addDays(3)),
+                       ("Next Monday", today.addDays(days_to_monday)),
+                       ("In 1 week", today.addDays(7)), ("In 2 weeks", today.addDays(14)),
+                       ("In 1 month", today.addMonths(1))]
+            fmt = self.settings["date_format"]
+            for label, d in choices:
+                iso = d.toString("yyyy-MM-dd")
+                sub.addAction(f"{label}\t{d.toString(fmt)}").triggered.connect(
+                    lambda _=False, iso=iso: self.bulk_set(tree, ids, key, iso))
+            sub.addSeparator()
+            c = common(key)
+            sub.addAction("Pick a date…").triggered.connect(
+                lambda: self._ask_date(tree, ids, key, title, c if isinstance(c, str) else ""))
+            sub.addAction("(Clear)").triggered.connect(lambda: self.bulk_set(tree, ids, key, ""))
+
+        date_menu("Set NextDue", "followup")
+        date_menu("Set Deadline", "complete_by")
+
+        menu.exec(tree.viewport().mapToGlobal(pos))
+
+    def _ask_priority(self, tree, ids):
+        cur = self._tasks[ids[0]].get("priority")
+        v, ok = QInputDialog.getDouble(self, "Set Priority", "Priority (0.00–99.99):",
+                                       float(cur) if cur not in (None, "") else 1.0, 0.0, 99.99, 2)
+        if ok:
+            self.bulk_set(tree, ids, "priority", round(v, 2))
+
+    def _ask_date(self, tree, ids, key, title, start):
+        iso = pick_date(self, title, start)
+        if iso:
+            self.bulk_set(tree, ids, key, iso)
+
+    def bulk_set(self, tree, ids, key, value, with_subtasks=False):
+        """Set one field on the given tasks (and, for Realm, all their subtasks)."""
+        targets = list(ids)
+        if with_subtasks:
+            seen = set(targets)
+            for tid in ids:
+                for d in self.db.descendants(tid):
+                    if d not in seen:
+                        seen.add(d)
+                        targets.append(d)
+        for tid in targets:
+            self.db.update_task(tid, **{key: value})
+        self.refresh(select_ids=ids, tree_for_select=tree)
+        header = COLUMNS[COL_INDEX[key]][1]
+        extra = f" (incl. {len(targets) - len(ids)} subtask(s))" if len(targets) > len(ids) else ""
+        shown = format_value(key, value, self.settings["date_format"]) or "blank"
+        self.statusBar().showMessage(f"{header} set to {shown} on {len(ids)} task(s){extra}", 5000)
 
     # ================================================================ close
     # ================================================================ database file
