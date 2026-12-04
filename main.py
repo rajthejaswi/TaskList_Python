@@ -175,7 +175,7 @@ class MainWindow(QMainWindow):
                   activated=lambda: self.quick_add(True)).setContext(Qt.ShortcutContext.WidgetShortcut)
         QShortcut(QKeySequence("Ctrl+Enter"), self.quick,
                   activated=lambda: self.quick_add(True)).setContext(Qt.ShortcutContext.WidgetShortcut)
-        bar.addWidget(self.quick, 3)
+        bar.addWidget(self.quick, 1)      # takes all the spare width
 
         def btn(text, tip, slot):
             b = QToolButton(self)
@@ -186,12 +186,8 @@ class MainWindow(QMainWindow):
             bar.addWidget(b)
             return b
 
-        btn("+ Peer", "Add as peer of the highlighted task (Enter)", lambda: self.quick_add(False))
-        btn("+ Sub", "Add as subtask of the highlighted task (Ctrl+Enter)", lambda: self.quick_add(True))
-        btn("New…", "New task with all details (Ctrl+Shift+N)", self.new_with_details)
-        btn("Details", "Open details of the highlighted task (Enter)", self.open_details)
-        btn("Delete", "Delete selected tasks and their subtasks (Del)", self.delete_selected)
-        bar.addSpacing(8)
+        # Peer / Sub / New / Details / Delete buttons removed: use Enter, Ctrl+Enter,
+        # Ctrl+Shift+N, Enter or double-click, and Del instead.
         btn("Manual order", "Clear column sorting and show your own order", self.set_manual_order)
         btn("Expand", "Expand all", lambda: self.expand_all(True))
         btn("Collapse", "Collapse all", lambda: self.expand_all(False))
@@ -202,7 +198,8 @@ class MainWindow(QMainWindow):
         self.filter.textChanged.connect(lambda _: self._filter_timer.start())
         self._filter_timer = QTimer(self, singleShot=True, interval=200)
         self._filter_timer.timeout.connect(self.refresh)
-        bar.addWidget(self.filter, 1)
+        self.filter.setFixedWidth(220)
+        bar.addWidget(self.filter)
         sb = QPushButton("⚙ Settings", self)
         sb.setAutoDefault(False)
         sb.clicked.connect(self.open_settings)

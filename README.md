@@ -25,7 +25,7 @@ Python 3.9+ on Windows, macOS or Linux.
 
 ## Using it
 
-**Adding tasks.** Type in the box at the top and press **Enter**. The new task is added as a **peer** of the highlighted task, directly below it. **Ctrl+Enter** adds it as a **subtask** instead. If nothing is highlighted, it goes to the end of the list. New tasks take the highlighted task's Realm, and their Category defaults to *Task*. **New…** (Ctrl+Shift+N) opens the full detail form.
+**Adding tasks.** Type in the box at the top and press **Enter**. The new task is added as a **peer** of the highlighted task, directly below it. **Ctrl+Enter** adds it as a **subtask** instead. If nothing is highlighted, it goes to the end of the list. New tasks take the highlighted task's Realm, and their Category defaults to *Task*. **Ctrl+Shift+N** opens the full detail form for a new task. (There are no toolbar buttons for adding, details or delete: use Enter, Ctrl+Enter, Ctrl+Shift+N, Enter/double-click and Del.)
 
 **Editing.** Double-click a task's **name** to open its detail window; to rename it in the list, click the name and press **F2**. Double-click any other cell (or press F2) to edit it in place. Realm, Category and Verb use drop-downs. Priority accepts 0.00–99.99, and dates open a calendar. To clear a date, select its text and press Delete. **Enter**, or a double-click on the Task or Info column, opens the detail screen.
 
